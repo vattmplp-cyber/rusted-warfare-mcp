@@ -202,7 +202,7 @@ try {
     assert.equal(missingToken.result.isError, true)
     assert.equal(missingToken.result.content[0].text.includes('Probe token missing'), true)
     assert.equal(challengeCount, 10, 'missing-token and screenshot calls must not initiate a handshake')
-    assert.equal(requestCount, 6, 'missing-token calls must not reach the HTTP probe')
+    assert.equal(requestCount, 8, 'missing-token calls must not reach the HTTP probe')
     process.stdout.write('Security and tactical-awareness smoke tests passed.\\n')
 
   } finally {

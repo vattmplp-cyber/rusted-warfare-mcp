@@ -811,7 +811,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
             int tileHeight = intAttr(root, "tileheight", 0);
             Map<String, Object> map = mapOf(
                     "name", selectedMap.getMapName(),
-                    "displayName", selectedMap.displayName(),
+                    "displayName", selectedMap.getMapName(),
                     "type", String.valueOf(selectedMap.getMapType()),
                     "orientation", root.getAttribute("orientation"),
                     "widthTiles", width,
@@ -854,7 +854,18 @@ public final class ProbeLauncher extends ExtensionLauncher {
                         objectCount++;
                         if (objects.size() >= 500) { objectsTruncated = true; continue; }
                         Map<String, Object> entry = mapOf(
-                            });
+                                "id", object.getAttribute("id"),
+                                "name", object.getAttribute("name"),
+                                "type", object.hasAttribute("class") ? object.getAttribute("class") : object.getAttribute("type"),
+                                "x", floatAttr(object, "x", 0f),
+                                "y", floatAttr(object, "y", 0f),
+                                "width", floatAttr(object, "width", 0f),
+                                "height", floatAttr(object, "height", 0f),
+                                "rotation", floatAttr(object, "rotation", 0f),
+                                "visible", !"0".equals(object.getAttribute("visible")),
+                                "properties", tmxProperties(object)
+                        );
+                        objects.add(entry);
                     objectGroups.add(mapOf("name", groupName, "properties", tmxProperties(child),
                             "objects", objects, "objectsReturned", objects.size()));
                 }
