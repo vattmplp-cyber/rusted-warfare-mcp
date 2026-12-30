@@ -242,12 +242,12 @@ const TOOLS = [
   },
   {
     name: 'rw_click',
-    description: '在游戏窗口里发合成点击（app 坐标，画面 ÷ 1.25）。clicks 写法："x,y" 普通、"x,y,c" 按住 Ctrl（面板里一次排 10 个）、"x,y,r" 右键（移动/攻击），多项用分号连接。会先把游戏窗口切到前台。',
+    description: '在游戏窗口里发合成点击（app 坐标，画面 ÷ 1.25）。clicks 写法："x,y" 普通、"x,y,c" 按住 Ctrl（面板里一次排 10 个）、"x,y,r" 右键（移动/攻击），多项用分号连接。默认 gapMs=0（无额外点击间隔）；仅在游戏窗口未处于前台时才切换焦点。',
     inputSchema: {
       type: 'object',
       properties: {
         clicks: { type: 'string' },
-        gapMs: { type: 'number' },
+        gapMs: { type: 'number', minimum: 0, maximum: 2000, default: 0 },
       },
       required: ['clicks'],
       additionalProperties: false,
@@ -404,7 +404,7 @@ async function callTool(name, args = {}) {
       const argv = ['-Clicks', args.clicks]
       if (args.gapMs !== undefined) {
         const gap = Number(args.gapMs)
-        if (!Number.isFinite(gap) || gap < 50 || gap > 2000) return errorResult('gapMs має бути від 50 до 2000')
+        if (!Number.isInteger(gap) || gap < 0 || gap > 2000) return errorResult('gapMs має бути цілим числом від 0 до 2000')
         argv.push('-GapMs', String(gap))
       }
       const r = await runPowerShell(script, argv, 60000)
