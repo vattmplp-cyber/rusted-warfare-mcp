@@ -70,7 +70,7 @@ values = [ "probe" ]
 }
 ```
 
-默认端口为 `17999`；如需更改，游戏与 MCP 环境中的 `RWPP_PROBE_PORT` 必须一致。根目录默认取 `server.mjs` 的上一级，也可用 `RWPP_PROBE_ROOT` 覆盖。HTTP 仅绑定 `127.0.0.1`，使用 Bearer-токен，并拒绝浏览器 Origin 请求。
+默认端口为 `17999`；如需更改，游戏与 MCP 环境中的 `RWPP_PROBE_PORT` 必须一致。`RWPP_PROBE_ROOT` 仅用于选择记录数据目录；可执行脚本和静态文档始终从当前仓库读取。HTTP 仅绑定 `127.0.0.1`，使用 Bearer-токен，并拒绝浏览器 Origin 请求。
 
 ### 3. 自检
 

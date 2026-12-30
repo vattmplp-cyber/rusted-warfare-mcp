@@ -14,8 +14,10 @@ import os from 'node:os'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
-// 项目根目录：默认是本文件上一级，可用环境变量 RWPP_PROBE_ROOT 覆盖
-const ROOT = process.env.RWPP_PROBE_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+// Executable scripts and static docs always come from this checked-out repository.
+// RWPP_PROBE_ROOT only selects the data directory; it cannot redirect executed code.
+const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const ROOT = process.env.RWPP_PROBE_ROOT || PROJECT_ROOT
 const PROBE_PORT = Number(process.env.RWPP_PROBE_PORT || 17999)
 if (!Number.isInteger(PROBE_PORT) || PROBE_PORT < 1024 || PROBE_PORT > 65535) {
   throw new Error('RWPP_PROBE_PORT must be an integer from 1024 to 65535')
@@ -24,7 +26,7 @@ if (!Number.isInteger(PROBE_PORT) || PROBE_PORT < 1024 || PROBE_PORT > 65535) {
 const PROBE = `http://127.0.0.1:${PROBE_PORT}`
 const TOKEN_FILE = path.join(os.homedir(), '.rwpp-probe', 'probe.token')
 const RECORDS = path.join(ROOT, 'records')
-const TOOLS_DIR = path.join(ROOT, 'tools')
+const TOOLS_DIR = path.join(PROJECT_ROOT, 'tools')
 const NODE = process.execPath
 
 const SERVER_INFO = { name: 'rusted-warfare', version: '1.0.0' }
@@ -333,14 +335,15 @@ async function callTool(name, args = {}) {
       return textResult(files)
     }
     case 'rw_summarize': {
-      const extra = args.since ? ['--since', String(args.since)] : []
+      const extra = ['--dir', RECORDS]
+      if (args.since) extra.push('--since', String(args.since))
       const r = await runNode(path.join(TOOLS_DIR, 'summarize.mjs'), extra)
       const out = (r.stdout || '') + (r.stderr ? '\n[stderr]\n' + r.stderr : '')
       return r.ok ? textResult(out) : errorResult(out || '分析脚本失败')
     }
     case 'rw_timeline': {
       const limit = String(Math.max(1, Math.min(500, Number(args.limit) || 80)))
-      const r = await runNode(path.join(TOOLS_DIR, 'timeline.mjs'), [limit])
+      const r = await runNode(path.join(TOOLS_DIR, 'timeline.mjs'), [limit, '--dir', RECORDS])
       const out = (r.stdout || '') + (r.stderr ? '\n[stderr]\n' + r.stderr : '')
       return r.ok ? textResult(out) : errorResult(out || '分析脚本失败')
     }
@@ -386,10 +389,10 @@ async function callTool(name, args = {}) {
     }
     case 'rw_playbook': {
       const DOCS = {
-        guide: path.join(ROOT, '画面操作指南.md'),
-        build: path.join(ROOT, '作战档案', '002-沙盒建造推导.md'),
-        mission1: path.join(ROOT, '作战档案', '003-战役第一关-DividingRiver.md'),
-        index: path.join(ROOT, '作战档案', 'README.md'),
+        guide: path.join(PROJECT_ROOT, '画面操作指南.md'),
+        build: path.join(PROJECT_ROOT, '作战档案', '002-沙盒建造推导.md'),
+        mission1: path.join(PROJECT_ROOT, '作战档案', '003-战役第一关-DividingRiver.md'),
+        index: path.join(PROJECT_ROOT, '作战档案', 'README.md'),
       }
       const doc = args.doc || 'summary'
       if (doc !== 'summary') {

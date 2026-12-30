@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 构建探针扩展 jar（Windows + 借用游戏自带 JDK 13）
+# Build the probe extension JAR (Windows / Git Bash / JDK 17).
 set -euo pipefail
 ROOT="${RWPP_GAME_ROOT:-}"
 if [[ -z "$ROOT" ]]; then
