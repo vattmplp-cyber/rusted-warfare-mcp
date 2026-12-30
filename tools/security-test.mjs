@@ -68,6 +68,22 @@ const probe = createServer((req, res) => {
       others: [{ eh: 202, type: 'Tank', team: 2, x: tacticalRevision ? 900 : 840, y: 100, hp: tacticalRevision ? 60 : 100, ownerKnown: true }],
       neutral: [{ eh: 303, type: 'Tree', team: -1, x: 400, y: 300, hp: 10, ownerKnown: false }]
     }))
+  } else if (req.url.startsWith('/map')) {
+    const parsed = new URL(req.url, 'http://127.0.0.1')
+    const selected = parsed.searchParams.get('layer')
+    const includeGrid = parsed.searchParams.get('grid') === '1'
+    res.end(JSON.stringify({
+      ok: true,
+      map: { name: 'fixture-map', widthTiles: 2, heightTiles: 2, tileWidthPx: 20, tileHeightPx: 20, worldWidthPx: 40, worldHeightPx: 40 },
+      fog: { mode: 'BasicFog', revealedMap: false },
+      layers: [{ name: 'Ground', kind: 'tile', widthTiles: 2, heightTiles: 2, nonEmptyTileCount: 4, uniqueGids: 2 }],
+      tilesets: [{ firstGid: 1, name: 'fixture-ground', source: null }],
+      objectGroups: [],
+      requestedLayer: selected,
+      requestedLayerFound: !selected || selected === 'Ground',
+      gridIncluded: includeGrid,
+      selectedLayer: includeGrid ? { name: 'Ground', rowRuns: [[[1, 2]], [[2, 2]]] } : null
+    }))
   } else {
     res.end(JSON.stringify({ ok: true, path: req.url }))
   }
@@ -138,6 +154,8 @@ try {
     const firstMap = JSON.parse(tacticalFirst.result.content[0].text)
     assert.equal(firstMap.changesSincePreviousCall.baseline, true)
     assert.equal(firstMap.layers.neutral.count, 1)
+    assert.equal(firstMap.mapLayout.map.widthTiles, 2)
+    assert.equal(firstMap.mapLayout.fog.mode, 'BasicFog')
     assert.ok(firstMap.grid.some((cell) => cell.hostile.count === 1))
     tacticalRevision = 1
     send(child, { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'rw_tactical_map', arguments: {} } })
@@ -146,6 +164,14 @@ try {
     assert.equal(secondMap.changesSincePreviousCall.baseline, false)
     assert.ok(secondMap.changesSincePreviousCall.returned.some((event) => event.kind === 'moved'))
     assert.ok(secondMap.changesSincePreviousCall.returned.some((event) => event.kind === 'damaged'))
+
+    // Full TMX tile grids are explicitly requested rather than attached to each tactical poll.
+    send(child, { jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'rw_map_layout', arguments: { layer: 'Ground', includeGrid: true } } })
+    const mapGrid = await waitForReply(replies, 13)
+    const parsedMapGrid = JSON.parse(mapGrid.result.content[0].text)
+    assert.equal(parsedMapGrid.gridIncluded, true)
+    assert.equal(parsedMapGrid.requestedLayer, 'Ground')
+    assert.deepEqual(parsedMapGrid.selectedLayer.rowRuns, [[[1, 2]], [[2, 2]]])
 
     // Screenshot remains optional; generic Linux CI must fail safely before calling PowerShell.
     send(child, { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'rw_screenshot', arguments: {} } })
@@ -159,11 +185,12 @@ try {
     assert.equal(init.result.serverInfo.name, 'rusted-warfare')
     assert.ok(list.result.tools.some((tool) => tool.name === 'rw_act'))
     assert.ok(list.result.tools.some((tool) => tool.name === 'rw_tactical_map'))
+    assert.ok(list.result.tools.some((tool) => tool.name === 'rw_map_layout'))
     assert.ok(list.result.tools.some((tool) => tool.name === 'rw_screenshot'))
     assert.ok(!list.result.tools.some((tool) => tool.name === 'rw_maintain'))
     assert.equal(receivedAuth, null, 'the raw token must never be sent over HTTP')
-    assert.equal(validProofCount, 6, 'all probe calls must carry a valid HMAC proof')
-    assert.equal(requestCount, 6, 'only authenticated probe calls may reach protected routes')
+    assert.equal(validProofCount, 8, 'all probe calls must carry a valid HMAC proof')
+    assert.equal(requestCount, 8, 'only authenticated probe calls may reach protected routes')
     assert.equal(ping.result.content[0].text.includes('"ok": true'), true)
     assert.equal(validSpawn.result.content[0].text.includes('/act?do=spawn'), true)
     assert.equal(invalidAction.result.isError, true)
@@ -174,7 +201,7 @@ try {
     assert.equal(spoofedServer.result.content[0].text.includes('invalid server proof'), true)
     assert.equal(missingToken.result.isError, true)
     assert.equal(missingToken.result.content[0].text.includes('Probe token missing'), true)
-    assert.equal(challengeCount, 8, 'missing-token and screenshot calls must not initiate a handshake')
+    assert.equal(challengeCount, 10, 'missing-token and screenshot calls must not initiate a handshake')
     assert.equal(requestCount, 6, 'missing-token calls must not reach the HTTP probe')
     process.stdout.write('Security and tactical-awareness smoke tests passed.\\n')
 

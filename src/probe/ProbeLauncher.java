@@ -21,6 +21,17 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.ByteArrayInputStream;
+import java.util.StringTokenizer;
+import java.util.TreeMap;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -52,6 +63,9 @@ public final class ProbeLauncher extends ExtensionLauncher {
     private static final String BUILD_TAG = "2026-11-03-native";
     private static final long SAMPLE_MS = 200;
     private static final long HEARTBEAT_MS = 5000;
+    private static final int MAX_MAP_XML_BYTES = 32 * 1024 * 1024;
+    private static final int MAX_MAP_CELLS = 1_000_000;
+    private static final int MAX_MAP_GRID_RUNS = 25_000;
 
     private static final Object WRITE_LOCK = new Object();
     private static BufferedWriter writer;
@@ -513,6 +527,359 @@ public final class ProbeLauncher extends ExtensionLauncher {
         return out;
     }
 
+    private static byte[] readBounded(InputStream input, int limit) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+            total += read;
+            if (total > limit) throw new IOException("input exceeds " + limit + " bytes");
+            out.write(buffer, 0, read);
+        }
+        return out.toByteArray();
+    }
+
+    private static int intAttr(Element element, String name, int fallback) {
+        try { return Integer.parseInt(element.getAttribute(name)); }
+        catch (Throwable ignored) { return fallback; }
+    }
+
+    private static float floatAttr(Element element, String name, float fallback) {
+        try {
+            float value = Float.parseFloat(element.getAttribute(name));
+            return Float.isFinite(value) ? value : fallback;
+        } catch (Throwable ignored) { return fallback; }
+    }
+
+    private static Element directChild(Element parent, String name) {
+        if (parent == null) return null;
+        NodeList nodes = parent.getChildNodes();
+        for (int i = 0; i < nodes.getLength(); i++) {
+            Node node = nodes.item(i);
+            if (node instanceof Element && name.equals(((Element) node).getTagName())) return (Element) node;
+        }
+        return null;
+    }
+
+    private static List<Element> directChildren(Element parent, String name) {
+        List<Element> result = new ArrayList<>();
+        if (parent == null) return result;
+        NodeList nodes = parent.getChildNodes();
+        for (int i = 0; i < nodes.getLength(); i++) {
+            Node node = nodes.item(i);
+            if (node instanceof Element && (name == null || name.equals(((Element) node).getTagName()))) {
+                result.add((Element) node);
+            }
+        }
+        return result;
+    }
+
+    private static Map<String, String> tmxProperties(Element parent) {
+        Map<String, String> properties = new LinkedHashMap<>();
+        Element holder = directChild(parent, "properties");
+        if (holder == null) return properties;
+        for (Element property : directChildren(holder, "property")) {
+            if (properties.size() >= 64) break;
+            String name = property.getAttribute("name");
+            if (name == null || name.isEmpty()) continue;
+            String value = property.hasAttribute("value") ? property.getAttribute("value") : property.getTextContent();
+            if (value != null && value.length() > 1024) value = value.substring(0, 1024);
+            properties.put(name, value == null ? "" : value);
+        }
+        return properties;
+    }
+
+    private static List<Map<String, Object>> parseTmxTilesets(Element root, Map<Long, Map<String, Object>> tileLookup) {
+        List<Map<String, Object>> output = new ArrayList<>();
+        for (Element element : directChildren(root, "tileset")) {
+            long firstGid = 0;
+            try { firstGid = Long.parseLong(element.getAttribute("firstgid")); } catch (Throwable ignored) { }
+            String name = element.getAttribute("name");
+            String source = element.getAttribute("source");
+            Map<Integer, Map<String, String>> tileProperties = new LinkedHashMap<>();
+            for (Element tile : directChildren(element, "tile")) {
+                int localId = intAttr(tile, "id", -1);
+                if (localId >= 0) {
+                    Map<String, String> properties = tmxProperties(tile);
+                    if (!properties.isEmpty()) tileProperties.put(localId, properties);
+                }
+            }
+            Map<String, Object> descriptor = mapOf(
+                    "firstGid", firstGid,
+                    "name", name,
+                    "source", source.isEmpty() ? null : source,
+                    "tileWidth", intAttr(element, "tilewidth", 0),
+                    "tileHeight", intAttr(element, "tileheight", 0),
+                    "tileCount", intAttr(element, "tilecount", 0),
+                    "embeddedTilePropertyCount", tileProperties.size()
+            );
+            output.add(descriptor);
+            Map<String, Object> internal = new LinkedHashMap<>();
+            internal.put("firstGid", firstGid);
+            internal.put("name", name.isEmpty() ? source : name);
+            internal.put("source", source);
+            internal.put("properties", tileProperties);
+            tileLookup.put(firstGid, internal);
+        }
+        output.sort((a, b) -> Long.compare(((Number) a.get("firstGid")).longValue(),
+                ((Number) b.get("firstGid")).longValue()));
+        return output;
+    }
+
+    private static long[] decodeTmxLayer(Element layer, int width, int height) throws Exception {
+        long expected = (long) width * (long) height;
+        if (width <= 0 || height <= 0 || expected > MAX_MAP_CELLS) {
+            throw new IOException("layer dimensions are invalid or exceed " + MAX_MAP_CELLS + " tiles");
+        }
+        Element data = directChild(layer, "data");
+        if (data == null) throw new IOException("layer has no data element");
+        if (!directChildren(data, "chunk").isEmpty()) throw new IOException("infinite/chunked layers are not supported yet");
+        String encoding = data.getAttribute("encoding");
+        String compression = data.getAttribute("compression");
+        long[] gids;
+        if ("csv".equalsIgnoreCase(encoding)) {
+            StringTokenizer tokens = new StringTokenizer(data.getTextContent(), ", \r\n\t");
+            if (tokens.countTokens() > MAX_MAP_CELLS) throw new IOException("too many CSV tile entries");
+            gids = new long[tokens.countTokens()];
+            for (int i = 0; i < gids.length; i++) gids[i] = Long.parseLong(tokens.nextToken()) & 0x1fffffffL;
+        } else if ("base64".equalsIgnoreCase(encoding)) {
+            byte[] encoded = java.util.Base64.getMimeDecoder().decode(data.getTextContent());
+            InputStream compressed = new ByteArrayInputStream(encoded);
+            if ("zlib".equalsIgnoreCase(compression)) compressed = new InflaterInputStream(compressed);
+            else if ("gzip".equalsIgnoreCase(compression)) compressed = new GZIPInputStream(compressed);
+            else if (compression != null && !compression.isEmpty()) throw new IOException("unsupported TMX compression: " + compression);
+            byte[] bytes;
+            try (InputStream decoded = compressed) {
+                bytes = readBounded(decoded, MAX_MAP_CELLS * 4);
+            }
+            if ((bytes.length & 3) != 0) throw new IOException("tile byte count is not divisible by 4");
+            java.nio.ByteBuffer buffer = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            gids = new long[bytes.length / 4];
+            for (int i = 0; i < gids.length; i++) gids[i] = Integer.toUnsignedLong(buffer.getInt()) & 0x1fffffffL;
+        } else if (encoding == null || encoding.isEmpty()) {
+            List<Element> tiles = directChildren(data, "tile");
+            if (tiles.size() > MAX_MAP_CELLS) throw new IOException("too many XML tile entries");
+            gids = new long[tiles.size()];
+            for (int i = 0; i < gids.length; i++) {
+                try { gids[i] = Long.parseLong(tiles.get(i).getAttribute("gid")) & 0x1fffffffL; }
+                catch (Throwable ignored) { gids[i] = 0; }
+            }
+        } else {
+            throw new IOException("unsupported TMX encoding: " + encoding);
+        }
+        if (gids.length != expected) {
+            throw new IOException("decoded tile count " + gids.length + " does not match layer dimensions " + expected);
+        }
+        return gids;
+    }
+
+    private static Map<String, Object> tileLegend(long gid, List<Map<String, Object>> tilesets,
+                                                   Map<Long, Map<String, Object>> tileLookup) {
+        Map<String, Object> legend = new LinkedHashMap<>();
+        legend.put("gid", gid);
+        Map<String, Object> selected = null;
+        long selectedFirst = -1;
+        for (Map<String, Object> tileset : tilesets) {
+            long first = ((Number) tileset.get("firstGid")).longValue();
+            if (first <= gid && first > selectedFirst) {
+                selectedFirst = first;
+                selected = tileLookup.get(first);
+            }
+        }
+        if (selected == null) return legend;
+        long localId = gid - selectedFirst;
+        legend.put("tileset", selected.get("name"));
+        legend.put("tileId", localId);
+        Object raw = selected.get("properties");
+        Map<String, String> props = raw instanceof Map
+                ? ((Map<Integer, Map<String, String>>) raw).get((int) localId) : null;
+        if (props != null && !props.isEmpty()) {
+            legend.put("properties", props);
+            List<String> hints = new ArrayList<>();
+            for (String key : props.keySet()) {
+                String lower = key.toLowerCase(java.util.Locale.ROOT);
+                if (java.util.Arrays.asList("water", "water-bridge", "lava", "lava-cliff",
+                        "cliff-soft", "large-cliff", "large-rock", "block-land", "res_pool").contains(lower)) {
+                    hints.add(lower);
+                }
+            }
+            if (!hints.isEmpty()) legend.put("semanticHints", hints);
+        } else if (selected.get("source") != null && !String.valueOf(selected.get("source")).isEmpty()) {
+            legend.put("propertiesStatus", "external tileset referenced; per-tile properties are not embedded in this TMX file");
+        }
+        return legend;
+    }
+
+    private static Map<String, Object> summarizeTmxLayer(Element layer, int mapWidth, int mapHeight,
+                                                          List<Map<String, Object>> tilesets,
+                                                          Map<Long, Map<String, Object>> tileLookup,
+                                                          boolean includeGrid, String requestedLayer) {
+        String name = layer.getAttribute("name");
+        int width = intAttr(layer, "width", mapWidth);
+        int height = intAttr(layer, "height", mapHeight);
+        Map<String, Object> result = mapOf("name", name, "kind", "tile", "widthTiles", width, "heightTiles", height,
+                "properties", tmxProperties(layer), "visible", !"0".equals(layer.getAttribute("visible")));
+        try {
+            long[] gids = decodeTmxLayer(layer, width, height);
+            Map<Long, Integer> counts = new TreeMap<>();
+            int nonEmpty = 0;
+            for (long gid : gids) {
+                if (gid != 0) {
+                    nonEmpty++;
+                    counts.put(gid, counts.getOrDefault(gid, 0) + 1);
+                }
+            }
+            result.put("tileCount", gids.length);
+            result.put("nonEmptyTileCount", nonEmpty);
+            result.put("uniqueGids", counts.size());
+            List<Map<String, Object>> frequencies = new ArrayList<>();
+            List<Map<String, Object>> legend = new ArrayList<>();
+            int added = 0;
+            for (Map.Entry<Long, Integer> entry : counts.entrySet()) {
+                if (added++ >= 128) break;
+                frequencies.add(mapOf("gid", entry.getKey(), "count", entry.getValue()));
+                legend.add(tileLegend(entry.getKey(), tilesets, tileLookup));
+            }
+            result.put("gidCounts", frequencies);
+            result.put("gidCountsTruncated", counts.size() > frequencies.size());
+            result.put("tileLegend", legend);
+            result.put("tileLegendTruncated", counts.size() > legend.size());
+            boolean selected = includeGrid && (requestedLayer == null || requestedLayer.isEmpty() ||
+                    name.equalsIgnoreCase(requestedLayer));
+            if (selected) {
+                List<Object> rows = new ArrayList<>();
+                int totalRuns = 0;
+                boolean truncated = false;
+                for (int y = 0; y < height && !truncated; y++) {
+                    List<Object> runs = new ArrayList<>();
+                    int x = 0;
+                    while (x < width) {
+                        long gid = gids[y * width + x];
+                        int run = 1;
+                        while (x + run < width && gids[y * width + x + run] == gid) run++;
+                        if (totalRuns >= MAX_MAP_GRID_RUNS) {
+                            truncated = true;
+                            break;
+                        }
+                        runs.add(List.of(gid, run));
+                        totalRuns++;
+                        x += run;
+                    }
+                    rows.add(runs);
+                }
+                result.put("rowRuns", rows);
+                result.put("rowRunEncoding", "[[globalTileId, runLength], ...] per tile row, left-to-right");
+                result.put("totalRunsReturned", totalRuns);
+                result.put("gridTruncated", truncated);
+            }
+        } catch (Throwable error) {
+            result.put("dataError", String.valueOf(error.getMessage()));
+            result.put("gridAvailable", false);
+        }
+        return result;
+    }
+
+    private static Map<String, Object> mapLayout(String requestedLayer, boolean includeGrid) {
+        try {
+            io.github.rwpp.game.Game game = gameOrNull();
+            if (game == null) return mapOf("ok", false, "error", "Game instance unavailable");
+            io.github.rwpp.game.GameRoom room = game.getGameRoom();
+            if (room == null || room.getSelectedMap() == null) return mapOf("ok", false, "error", "No active selected map");
+            io.github.rwpp.game.map.GameMap selectedMap = room.getSelectedMap();
+            byte[] xml;
+            try (InputStream input = selectedMap.openInputStream()) {
+                xml = readBounded(input, MAX_MAP_XML_BYTES);
+            }
+            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+            factory.setNamespaceAware(false);
+            factory.setXIncludeAware(false);
+            factory.setExpandEntityReferences(false);
+            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+            Document document = factory.newDocumentBuilder().parse(new ByteArrayInputStream(xml));
+            Element root = document.getDocumentElement();
+            if (root == null || !"map".equalsIgnoreCase(root.getTagName())) {
+                return mapOf("ok", false, "error", "Selected map is not a TMX XML map");
+            }
+            int width = intAttr(root, "width", 0);
+            int height = intAttr(root, "height", 0);
+            int tileWidth = intAttr(root, "tilewidth", 0);
+            int tileHeight = intAttr(root, "tileheight", 0);
+            Map<String, Object> map = mapOf(
+                    "name", selectedMap.getMapName(),
+                    "displayName", selectedMap.displayName(),
+                    "type", String.valueOf(selectedMap.getMapType()),
+                    "orientation", root.getAttribute("orientation"),
+                    "widthTiles", width,
+                    "heightTiles", height,
+                    "tileWidthPx", tileWidth,
+                    "tileHeightPx", tileHeight,
+                    "worldWidthPx", (long) width * tileWidth,
+                    "worldHeightPx", (long) height * tileHeight,
+                    "infinite", "1".equals(root.getAttribute("infinite")),
+                    "properties", tmxProperties(root)
+            );
+            Map<String, Object> fog = mapOf(
+                    "mode", String.valueOf(room.getFogMode()),
+                    "revealedMap", room.getRevealedMap()
+            );
+            Map<Long, Map<String, Object>> tileLookup = new LinkedHashMap<>();
+            List<Map<String, Object>> tilesets = parseTmxTilesets(root, tileLookup);
+            List<Object> layers = new ArrayList<>();
+            List<Object> objectGroups = new ArrayList<>();
+            Object selectedLayerResult = null;
+            List<String> layerNames = new ArrayList<>();
+            int objectCount = 0;
+            boolean objectsTruncated = false;
+            for (Element child : directChildren(root, null)) {
+                String tag = child.getTagName();
+                if ("layer".equals(tag)) {
+                    String name = child.getAttribute("name");
+                    layerNames.add(name);
+                    Map<String, Object> layerResult = summarizeTmxLayer(child, width, height, tilesets, tileLookup,
+                            includeGrid && (requestedLayer == null || requestedLayer.isEmpty() || name.equalsIgnoreCase(requestedLayer)),
+                            requestedLayer);
+                    layers.add(layerResult);
+                    if (includeGrid && (requestedLayer == null || requestedLayer.isEmpty() || name.equalsIgnoreCase(requestedLayer))) {
+                        selectedLayerResult = layerResult;
+                    }
+                } else if ("objectgroup".equals(tag)) {
+                    String groupName = child.getAttribute("name");
+                    List<Object> objects = new ArrayList<>();
+                    for (Element object : directChildren(child, "object")) {
+                        objectCount++;
+                        if (objects.size() >= 500) { objectsTruncated = true; continue; }
+                        Map<String, Object> entry = mapOf(
+                            });
+                    objectGroups.add(mapOf("name", groupName, "properties", tmxProperties(child),
+                            "objects", objects, "objectsReturned", objects.size()));
+                }
+            }
+            boolean requestedFound = requestedLayer == null || requestedLayer.isEmpty() ||
+                    layerNames.stream().anyMatch(name -> name.equalsIgnoreCase(requestedLayer));
+            return mapOf(
+                    "ok", true,
+                    "map", map,
+                    "fog", fog,
+                    "tilesets", tilesets,
+                    "layers", layers,
+                    "selectedLayer", selectedLayerResult,
+                    "objectGroups", objectGroups,
+                    "objectCount", objectCount,
+                    "objectsTruncated", objectsTruncated,
+                    "requestedLayer", requestedLayer == null || requestedLayer.isEmpty() ? null : requestedLayer,
+                    "requestedLayerFound", requestedFound,
+                    "gridIncluded", includeGrid
+            );
+        } catch (Throwable error) {
+            return mapOf("ok", false, "error", "Map layout read failed: " + String.valueOf(error.getMessage()));
+        }
+    }
+
     // ---------- HTTP ----------
 
     private void startHttp() {
@@ -696,6 +1063,10 @@ public final class ProbeLauncher extends ExtensionLauncher {
                     body = json(snapshot());
                 } else if (path.equals("/units")) {
                     body = json(unitPositions(firstParam(query, "side"), firstParam(query, "neutral")));
+                } else if (path.equals("/map")) {
+                    String requestedLayer = firstParam(query, "layer");
+                    boolean includeGrid = "1".equals(firstParam(query, "grid"));
+                    body = json(mapLayout(requestedLayer, includeGrid));
                 } else if (path.equals("/missions")) {
                     body = json(missionList());
                 } else if (path.equals("/panel")) {

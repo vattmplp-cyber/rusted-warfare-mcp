@@ -36,6 +36,7 @@ const PROTOCOL = '2024-11-05'
 // Tactical diffs are local to this MCP process and update only when requested.
 // Screenshots are never polled or attached automatically.
 let previousTactical = null
+let cachedMapLayout = null
 
 function readProbeToken() {
   let token
@@ -149,7 +150,7 @@ function finiteNumber(value) {
   return Number.isFinite(number) ? number : null
 }
 
-function makeTacticalMap(state, units, cellSize) {
+function makeTacticalMap(state, units, cellSize, mapInfo = null) {
   const mine = Array.isArray(units.mine) ? units.mine : []
   const hostile = Array.isArray(units.others) ? units.others : []
   const neutral = Array.isArray(units.neutral) ? units.neutral : []
@@ -252,6 +253,8 @@ function makeTacticalMap(state, units, cellSize) {
   return {
     capturedAt: new Date().toISOString(),
     map: state.map || state.room || null,
+    mapLayout: mapInfo && mapInfo.data ? mapInfo.data : null,
+    mapLayoutError: mapInfo && mapInfo.error ? mapInfo.error : null,
     myTeam: units.myTeam ?? state.eco?.team ?? null,
     camera,
     coordinateSystem: { unit: 'world pixels', gridOrigin: { x: 0, y: 0 }, cellSize },
@@ -307,6 +310,18 @@ const TOOLS = [
     name: 'rw_screenshot',
     description: '按需获取当前 RWPP 游戏窗口的真实截图并作为 MCP image 返回。它是可选的视觉辅助，不会自动在每次状态查询时触发，也不会主动切换游戏窗口焦点。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'rw_map_layout',
+    description: '读取当前实际加载地图的 TMX 结构：地图边界和像素尺寸、Ground/Items/Units/Triggers 等图层、瓦片集及已嵌入的瓦片属性、触发器/对象坐标。传 layer="Ground" 与 includeGrid=true 时返回逐行 RLE GID 网格；不要把未知瓦片属性猜成通行性。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        layer: { type: 'string', maxLength: 64 },
+        includeGrid: { type: 'boolean', default: false },
+      },
+      additionalProperties: false,
+    },
   },
   {
     name: 'rw_units',
@@ -446,7 +461,30 @@ async function callTool(name, args = {}) {
       ])
       if (!state.ok) return errorResult('无法读取战局状态：' + state.error)
       if (!units.ok) return errorResult('无法读取单位态势：' + units.error)
-      return textResult(makeTacticalMap(state.data || {}, units.data || {}, cellSize))
+      const stateData = state.data || {}
+      const mapName = String(stateData.map?.name || stateData.room?.displayMapName || '')
+      if (mapName && (!cachedMapLayout || cachedMapLayout.mapName !== mapName)) {
+        const map = await probe('/map', 15000)
+        cachedMapLayout = map.ok ? { mapName, data: map.data } : { mapName, error: map.error }
+      }
+      const mapInfo = cachedMapLayout && cachedMapLayout.mapName === mapName ? cachedMapLayout : null
+      return textResult(makeTacticalMap(stateData, units.data || {}, cellSize, mapInfo))
+    }
+    case 'rw_map_layout': {
+      const layer = args.layer === undefined ? '' : args.layer
+      const includeGrid = args.includeGrid === true
+      if (typeof layer !== 'string' || layer.length > 64 || /[\r\n\0]/.test(layer)) {
+        return errorResult('layer 必须是普通文本，最多 64 个字符')
+      }
+      if (includeGrid && !layer.trim()) {
+        return errorResult('请求完整瓦片网格时必须指定 layer，例如 Ground')
+      }
+      const query = '/map?layer=' + encodeURIComponent(layer) + '&grid=' + (includeGrid ? '1' : '0')
+      const r = await probe(query, 20000)
+      if (!r.ok) return errorResult('无法读取地图结构：' + r.error)
+      if (!r.data || r.data.ok !== true) return errorResult(String(r.data?.error || '地图结构不可用'))
+      if (r.data.requestedLayerFound === false) return errorResult('地图中不存在图层：' + layer)
+      return textResult(r.data)
     }
     case 'rw_screenshot': {
       if (process.platform !== 'win32') return errorResult('rw_screenshot 当前仅支持 Windows RWPP 桌面窗口')
