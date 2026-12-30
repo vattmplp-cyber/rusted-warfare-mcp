@@ -15,10 +15,11 @@ fs.mkdirSync(tokenDir, { recursive: true })
 fs.writeFileSync(path.join(tokenDir, 'probe.token'), token, { mode: 0o600 })
 
 let receivedAuth = null
-let receivedClientProof = false
+let validProofCount = 0
 let requestCount = 0
 let challengeCount = 0
 let spoofChallenge = false
+let tamperTarget = false
 const pendingChallenges = new Map()
 const probe = createServer((req, res) => {
   if (req.url === '/challenge') {
@@ -32,22 +33,25 @@ const probe = createServer((req, res) => {
     res.end(JSON.stringify({ nonce, proof }))
     return
   }
-  requestCount += 1
-  receivedAuth = req.headers.authorization || null
   const nonce = req.headers['x-probe-nonce']
   const proof = req.headers['x-probe-proof']
   const expiresAt = pendingChallenges.get(nonce)
   pendingChallenges.delete(nonce)
+  const targetForProof = tamperTarget ? '/act?do=credits&v=999' : req.url
   const expected = typeof nonce === 'string'
-    ? createHmac('sha256', token).update('client:' + nonce).digest('base64url')
+    ? createHmac('sha256', token).update('client:GET:' + targetForProof + ':' + nonce).digest('base64url')
     : ''
-  receivedClientProof = Boolean(expiresAt && expiresAt >= Date.now() &&
-    typeof proof === 'string' && timingSafeEqual(Buffer.from(expected), Buffer.from(proof)))
-  if (!receivedClientProof) {
+  const validProof = Boolean(expiresAt && expiresAt >= Date.now() &&
+    typeof proof === 'string' && Buffer.from(expected).length === Buffer.from(proof).length &&
+    timingSafeEqual(Buffer.from(expected), Buffer.from(proof)))
+  if (!validProof) {
     res.writeHead(401, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ error: 'unauthorized' }))
     return
   }
+  validProofCount += 1
+  requestCount += 1
+  receivedAuth = req.headers.authorization || null
   res.writeHead(200, { 'content-type': 'application/json' })
   res.end(JSON.stringify({ ok: true, path: req.url }))
 })
@@ -103,29 +107,35 @@ try {
     const validSpawn = await waitForReply(replies, 4)
     const invalidAction = await waitForReply(replies, 5)
     const invalidClick = await waitForReply(replies, 6)
-    spoofChallenge = true
+    tamperTarget = true
     send(child, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'rw_probe_ping', arguments: {} } })
-    const spoofedServer = await waitForReply(replies, 7)
+    const tamperedPath = await waitForReply(replies, 7)
+    tamperTarget = false
+    spoofChallenge = true
+    send(child, { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'rw_probe_ping', arguments: {} } })
+    const spoofedServer = await waitForReply(replies, 8)
     spoofChallenge = false
     fs.unlinkSync(path.join(tokenDir, 'probe.token'))
-    send(child, { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'rw_probe_ping', arguments: {} } })
-    const missingToken = await waitForReply(replies, 8)
+    send(child, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'rw_probe_ping', arguments: {} } })
+    const missingToken = await waitForReply(replies, 9)
     assert.equal(init.result.serverInfo.name, 'rusted-warfare')
     assert.ok(list.result.tools.some((tool) => tool.name === 'rw_act'))
     assert.ok(!list.result.tools.some((tool) => tool.name === 'rw_maintain'))
     assert.equal(receivedAuth, null, 'the raw token must never be sent over HTTP')
-    assert.equal(receivedClientProof, true, 'client must send a valid HMAC proof')
+    assert.equal(validProofCount, 2, 'valid requests must carry a valid HMAC bound to the exact method and path')
     assert.equal(requestCount, 2, 'only valid tool calls may reach the protected HTTP routes')
     assert.equal(ping.result.content[0].text.includes('"ok": true'), true)
     assert.equal(validSpawn.result.content[0].text.includes('/act?do=spawn'), true)
     assert.equal(invalidAction.result.isError, true)
     assert.equal(invalidClick.result.isError, true)
+    assert.equal(tamperedPath.result.isError, true, 'a captured proof must not authorize a rewritten path')
+    assert.equal(tamperedPath.result.content[0].text.includes('Probe HTTP 401'), true)
     assert.equal(spoofedServer.result.isError, true, 'a fake process on the loopback port must fail server authentication')
     assert.equal(spoofedServer.result.content[0].text.includes('invalid server proof'), true)
     assert.equal(requestCount, 2, 'invalid server proofs must not reach protected routes')
     assert.equal(missingToken.result.isError, true)
     assert.equal(missingToken.result.content[0].text.includes('Probe token missing'), true)
-    assert.equal(challengeCount, 3, 'missing-token calls must not initiate a handshake')
+    assert.equal(challengeCount, 4, 'missing-token calls must not initiate a handshake')
     assert.equal(requestCount, 2, 'missing-token calls must not reach the HTTP probe')
     process.stdout.write('Security smoke tests passed.\n')
   } finally {

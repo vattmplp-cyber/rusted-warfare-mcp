@@ -71,7 +71,7 @@ async function probe(pathname, timeoutMs = 6000) {
     if (!timingSafeEqual(Buffer.from(expectedServerProof), Buffer.from(serverProof))) {
       return { ok: false, error: 'Probe server authentication failed: invalid server proof' }
     }
-    const clientProof = createHmac('sha256', token).update(`client:${nonce}`).digest('base64url')
+    const clientProof = createHmac('sha256', token).update(`client:GET:${pathname}:${nonce}`).digest('base64url')
     const res = await fetch(PROBE + pathname, {
       headers: { 'X-Probe-Nonce': nonce, 'X-Probe-Proof': clientProof },
       signal: controller.signal,

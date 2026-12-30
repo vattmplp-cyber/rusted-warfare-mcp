@@ -593,13 +593,14 @@ public final class ProbeLauncher extends ExtensionLauncher {
         return mapOf("nonce", nonce, "proof", hmac("server:" + nonce));
     }
 
-    private static boolean authorized(String nonce, String proof) {
-        if (authToken == null || nonce == null || proof == null ||
-                !nonce.matches("[A-Za-z0-9_-]{43}") || !proof.matches("[A-Za-z0-9_-]{43}")) return false;
+    private static boolean authorized(String nonce, String proof, String requestTarget) {
+        if (authToken == null || nonce == null || proof == null || requestTarget == null ||
+                !nonce.matches("[A-Za-z0-9_-]{43}") || !proof.matches("[A-Za-z0-9_-]{43}") ||
+                requestTarget.length() > 4096 || requestTarget.indexOf('\\r') >= 0 || requestTarget.indexOf('\\n') >= 0) return false;
         Long expiresAt = CHALLENGES.remove(nonce);
         if (expiresAt == null || expiresAt < System.currentTimeMillis()) return false;
         try {
-            byte[] expected = hmac("client:" + nonce).getBytes(StandardCharsets.UTF_8);
+            byte[] expected = hmac("client:GET:" + requestTarget + ":" + nonce).getBytes(StandardCharsets.UTF_8);
             byte[] supplied = proof.getBytes(StandardCharsets.UTF_8);
             return MessageDigest.isEqual(expected, supplied);
         } catch (Throwable ignored) {
@@ -665,7 +666,9 @@ public final class ProbeLauncher extends ExtensionLauncher {
                     }
                     continue;
                 }
-                if (!authorized(headers.get("x-probe-nonce"), headers.get("x-probe-proof"))) {
+                String[] requestParts = requestLine.split(" ");
+                String requestTarget = requestParts.length > 1 ? requestParts[1] : "/";
+                if (!authorized(headers.get("x-probe-nonce"), headers.get("x-probe-proof"), requestTarget)) {
                     writeResponse(socket.getOutputStream(), 401, json(mapOf("error", "unauthorized")));
                     continue;
                 }
