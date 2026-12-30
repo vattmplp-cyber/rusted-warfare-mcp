@@ -866,6 +866,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
                                 "properties", tmxProperties(object)
                         );
                         objects.add(entry);
+                    }
                     objectGroups.add(mapOf("name", groupName, "properties", tmxProperties(child),
                             "objects", objects, "objectsReturned", objects.size()));
                 }
