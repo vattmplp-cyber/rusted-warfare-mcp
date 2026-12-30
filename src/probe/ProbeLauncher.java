@@ -580,11 +580,12 @@ public final class ProbeLauncher extends ExtensionLauncher {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
     }
 
-    private static Map<String, Object> createChallenge() throws Exception {
+    private static synchronized Map<String, Object> createChallenge() throws Exception {
         long now = System.currentTimeMillis();
-        if (CHALLENGES.size() > 1024) {
-            CHALLENGES.entrySet().removeIf(entry -> entry.getValue() < now);
-        }
+        CHALLENGES.entrySet().removeIf(entry -> entry.getValue() < now);
+        // Bound memory even if another local process floods the unauthenticated
+        // challenge endpoint. Every challenge expires after 30 seconds.
+        if (CHALLENGES.size() >= 256) return null;
         byte[] random = new byte[32];
         new SecureRandom().nextBytes(random);
         String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
@@ -656,7 +657,12 @@ public final class ProbeLauncher extends ExtensionLauncher {
                 String path = parsePath(requestLine);
                 String query = parseQuery(requestLine);
                 if (path.equals("/challenge")) {
-                    writeResponse(socket.getOutputStream(), 200, json(createChallenge()));
+                    Map<String, Object> challenge = createChallenge();
+                    if (challenge == null) {
+                        writeResponse(socket.getOutputStream(), 429, json(mapOf("error", "too many pending challenges")));
+                    } else {
+                        writeResponse(socket.getOutputStream(), 200, json(challenge));
+                    }
                     continue;
                 }
                 if (!authorized(headers.get("x-probe-nonce"), headers.get("x-probe-proof"))) {
