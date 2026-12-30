@@ -7,9 +7,9 @@ This project controls a local Rusted Warfare / RWPP game process. It is not desi
 ## Local HTTP authentication
 
 - The Java extension binds only to IPv4 loopback (127.0.0.1).
-- On first start it generates a 256-bit random Bearer token at `%USERPROFILE%\.rwpp-probe\probe.token` (Windows) or `~/.rwpp-probe/probe.token`.
-- The MCP server reads the same token and sends it in the Authorization header.
-- HTTP accepts GET only, requires the exact loopback Host, rejects browser Origin requests, and compares the token in constant time.
+- On first start it generates a 256-bit random shared HMAC key at `%USERPROFILE%\.rwpp-probe\probe.token` (Windows) or `~/.rwpp-probe/probe.token`.
+- The MCP server verifies a server HMAC challenge and sends a one-time client HMAC proof. The shared key itself is never transmitted over HTTP.
+- HTTP accepts GET only, requires the exact loopback Host, rejects browser Origin requests, and compares HMAC proofs in constant time and rejects reused or expired challenges.
 - The `/cmd` and `/cmdlist` routes and their unused command-execution handlers are removed.
 - If the token cannot be created or validated, the HTTP listener fails closed.
 - The listener uses one explicit port, `RWPP_PROBE_PORT` (default 17999); it does not silently fall through to another port.

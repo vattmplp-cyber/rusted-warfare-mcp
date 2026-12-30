@@ -70,7 +70,7 @@ values = [ "probe" ]
 }
 ```
 
-默认端口为 `17999`；如需更改，游戏与 MCP 环境中的 `RWPP_PROBE_PORT` 必须一致。`RWPP_PROBE_ROOT` 仅用于选择记录数据目录；可执行脚本和静态文档始终从当前仓库读取。HTTP 仅绑定 `127.0.0.1`，使用 Bearer-токен，并拒绝浏览器 Origin 请求。
+默认端口为 `17999`；如需更改，游戏与 MCP 环境中的 `RWPP_PROBE_PORT` 必须一致。`RWPP_PROBE_ROOT` 仅用于选择记录数据目录；可执行脚本和静态文档始终从当前仓库读取。HTTP 仅绑定 `127.0.0.1`，使用基于本地密钥的 HMAC 双向挑战应答，并拒绝浏览器 Origin 请求；密钥本身不会通过 HTTP 发送。
 
 ### 3. 自检
 
@@ -109,7 +109,7 @@ node tools/mcp-test.mjs     # 顺带验证 rw_playbook / rw_panel_map
 
 ## 安全与隐私
 
-- HTTP API 仅接受带有 `Authorization: Bearer` 的请求，拒绝非本地 Host、浏览器 Origin 和非 GET 请求。
+- HTTP API 先校验服务器 HMAC 证明，再接受一次性客户端 HMAC 证明；密钥本身不会通过 HTTP 发送。服务拒绝非本地 Host、浏览器 Origin 和非 GET 请求。
 - MCP 从 `%USERPROFILE%\.rwpp-probe\probe.token` 读取令牌；游戏与 MCP 应由同一个 Windows 用户启动。
 - 默认不记录聊天内容、玩家姓名、键盘按键或光标位置。只有显式设置 `RWPP_PROBE_RECORD_KEYS=1` / `RWPP_PROBE_RECORD_CURSOR=1` 才会记录相应的诊断数据。
 - 已移除外部绝对路径 `rwpp-maintain.mjs` 执行入口；PowerShell 不再使用 `ExecutionPolicy Bypass`。

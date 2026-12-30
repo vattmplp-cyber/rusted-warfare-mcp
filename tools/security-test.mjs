@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -14,10 +15,39 @@ fs.mkdirSync(tokenDir, { recursive: true })
 fs.writeFileSync(path.join(tokenDir, 'probe.token'), token, { mode: 0o600 })
 
 let receivedAuth = null
+let receivedClientProof = false
 let requestCount = 0
+let challengeCount = 0
+let spoofChallenge = false
+const pendingChallenges = new Map()
 const probe = createServer((req, res) => {
+  if (req.url === '/challenge') {
+    challengeCount += 1
+    const nonce = randomBytes(32).toString('base64url')
+    const proof = spoofChallenge
+      ? 'B'.repeat(43)
+      : createHmac('sha256', token).update('server:' + nonce).digest('base64url')
+    pendingChallenges.set(nonce, Date.now() + 30000)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ nonce, proof }))
+    return
+  }
   requestCount += 1
   receivedAuth = req.headers.authorization || null
+  const nonce = req.headers['x-probe-nonce']
+  const proof = req.headers['x-probe-proof']
+  const expiresAt = pendingChallenges.get(nonce)
+  pendingChallenges.delete(nonce)
+  const expected = typeof nonce === 'string'
+    ? createHmac('sha256', token).update('client:' + nonce).digest('base64url')
+    : ''
+  receivedClientProof = Boolean(expiresAt && expiresAt >= Date.now() &&
+    typeof proof === 'string' && timingSafeEqual(Buffer.from(expected), Buffer.from(proof)))
+  if (!receivedClientProof) {
+    res.writeHead(401, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: 'unauthorized' }))
+    return
+  }
   res.writeHead(200, { 'content-type': 'application/json' })
   res.end(JSON.stringify({ ok: true, path: req.url }))
 })
@@ -73,20 +103,29 @@ try {
     const validSpawn = await waitForReply(replies, 4)
     const invalidAction = await waitForReply(replies, 5)
     const invalidClick = await waitForReply(replies, 6)
-    fs.unlinkSync(path.join(tokenDir, 'probe.token'))
+    spoofChallenge = true
     send(child, { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'rw_probe_ping', arguments: {} } })
-    const missingToken = await waitForReply(replies, 7)
+    const spoofedServer = await waitForReply(replies, 7)
+    spoofChallenge = false
+    fs.unlinkSync(path.join(tokenDir, 'probe.token'))
+    send(child, { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'rw_probe_ping', arguments: {} } })
+    const missingToken = await waitForReply(replies, 8)
     assert.equal(init.result.serverInfo.name, 'rusted-warfare')
     assert.ok(list.result.tools.some((tool) => tool.name === 'rw_act'))
     assert.ok(!list.result.tools.some((tool) => tool.name === 'rw_maintain'))
-    assert.equal(receivedAuth, 'Bearer ' + token)
-    assert.equal(requestCount, 2, 'only valid tool calls may reach the HTTP probe')
+    assert.equal(receivedAuth, null, 'the raw token must never be sent over HTTP')
+    assert.equal(receivedClientProof, true, 'client must send a valid HMAC proof')
+    assert.equal(requestCount, 2, 'only valid tool calls may reach the protected HTTP routes')
     assert.equal(ping.result.content[0].text.includes('"ok": true'), true)
     assert.equal(validSpawn.result.content[0].text.includes('/act?do=spawn'), true)
     assert.equal(invalidAction.result.isError, true)
     assert.equal(invalidClick.result.isError, true)
+    assert.equal(spoofedServer.result.isError, true, 'a fake process on the loopback port must fail server authentication')
+    assert.equal(spoofedServer.result.content[0].text.includes('invalid server proof'), true)
+    assert.equal(requestCount, 2, 'invalid server proofs must not reach protected routes')
     assert.equal(missingToken.result.isError, true)
     assert.equal(missingToken.result.content[0].text.includes('Probe token missing'), true)
+    assert.equal(challengeCount, 3, 'missing-token calls must not initiate a handshake')
     assert.equal(requestCount, 2, 'missing-token calls must not reach the HTTP probe')
     process.stdout.write('Security smoke tests passed.\n')
   } finally {

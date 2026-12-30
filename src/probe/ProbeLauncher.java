@@ -31,6 +31,8 @@ import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermission;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -56,6 +58,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
     private static File sessionFile;
     private static volatile int eventCount = 0;
     private static volatile String authToken;
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> CHALLENGES = new java.util.concurrent.ConcurrentHashMap<>();
 
     private final long startedAt = System.currentTimeMillis();
     private volatile int port = DEFAULT_PORT;
@@ -570,11 +573,37 @@ public final class ProbeLauncher extends ExtensionLauncher {
         return token;
     }
 
-    private static boolean authorized(String header) {
-        if (authToken == null || header == null || !header.startsWith("Bearer ")) return false;
-        byte[] expected = authToken.getBytes(StandardCharsets.UTF_8);
-        byte[] supplied = header.substring(7).getBytes(StandardCharsets.UTF_8);
-        return MessageDigest.isEqual(expected, supplied);
+    private static String hmac(String message) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(authToken.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] digest = mac.doFinal(message.getBytes(StandardCharsets.UTF_8));
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+    }
+
+    private static Map<String, Object> createChallenge() throws Exception {
+        long now = System.currentTimeMillis();
+        if (CHALLENGES.size() > 1024) {
+            CHALLENGES.entrySet().removeIf(entry -> entry.getValue() < now);
+        }
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+        CHALLENGES.put(nonce, now + 30000L);
+        return mapOf("nonce", nonce, "proof", hmac("server:" + nonce));
+    }
+
+    private static boolean authorized(String nonce, String proof) {
+        if (authToken == null || nonce == null || proof == null ||
+                !nonce.matches("[A-Za-z0-9_-]{43}") || !proof.matches("[A-Za-z0-9_-]{43}")) return false;
+        Long expiresAt = CHALLENGES.remove(nonce);
+        if (expiresAt == null || expiresAt < System.currentTimeMillis()) return false;
+        try {
+            byte[] expected = hmac("client:" + nonce).getBytes(StandardCharsets.UTF_8);
+            byte[] supplied = proof.getBytes(StandardCharsets.UTF_8);
+            return MessageDigest.isEqual(expected, supplied);
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static Map<String, String> readHeaders(InputStream in) throws IOException {
@@ -624,12 +653,16 @@ public final class ProbeLauncher extends ExtensionLauncher {
                     writeResponse(socket.getOutputStream(), 403, json(mapOf("error", "browser Origin requests are not accepted")));
                     continue;
                 }
-                if (!authorized(headers.get("authorization"))) {
+                String path = parsePath(requestLine);
+                String query = parseQuery(requestLine);
+                if (path.equals("/challenge")) {
+                    writeResponse(socket.getOutputStream(), 200, json(createChallenge()));
+                    continue;
+                }
+                if (!authorized(headers.get("x-probe-nonce"), headers.get("x-probe-proof"))) {
                     writeResponse(socket.getOutputStream(), 401, json(mapOf("error", "unauthorized")));
                     continue;
                 }
-                String path = parsePath(requestLine);
-                String query = parseQuery(requestLine);
                 String body;
                 int code = 200;
                 if (path.equals("/ping")) {

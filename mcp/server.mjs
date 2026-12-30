@@ -11,6 +11,7 @@ import { execFile } from 'node:child_process'
 import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
+import { createHmac, timingSafeEqual } from 'node:crypto'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
@@ -50,8 +51,24 @@ async function probe(pathname, timeoutMs = 6000) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
+    // Authenticate the probe itself first. A process that merely grabbed the
+    // loopback port cannot forge this proof and never receives our shared key.
+    const challengeResponse = await fetch(PROBE + '/challenge', { signal: controller.signal })
+    if (!challengeResponse.ok) return { ok: false, error: `Probe challenge HTTP ${challengeResponse.status}` }
+    const challenge = await challengeResponse.json()
+    const nonce = challenge && challenge.nonce
+    const serverProof = challenge && challenge.proof
+    if (typeof nonce !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(nonce) ||
+        typeof serverProof !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(serverProof)) {
+      return { ok: false, error: 'Probe server authentication failed: malformed challenge' }
+    }
+    const expectedServerProof = createHmac('sha256', token).update(`server:${nonce}`).digest('base64url')
+    if (!timingSafeEqual(Buffer.from(expectedServerProof), Buffer.from(serverProof))) {
+      return { ok: false, error: 'Probe server authentication failed: invalid server proof' }
+    }
+    const clientProof = createHmac('sha256', token).update(`client:${nonce}`).digest('base64url')
     const res = await fetch(PROBE + pathname, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { 'X-Probe-Nonce': nonce, 'X-Probe-Proof': clientProof },
       signal: controller.signal,
     })
     const responseText = await res.text()
