@@ -79,13 +79,15 @@ node tools/mcp-smoke.mjs    # initialize + tools/list + 一次调用
 node tools/mcp-test.mjs     # 顺带验证 rw_playbook / rw_panel_map
 ```
 
-## 工具（14 个）
+## 工具（16 个）
 
 | 工具 | 读/写 | 作用 |
 | --- | --- | --- |
 | `rw_probe_ping` | 读 | 探针是否在线（构建号、运行时长） |
 | `rw_state` | 读 | 战局快照：经济/生产/战斗/UI/选中/相机 |
-| `rw_units` | 读 | 单位坐标 + 稳定对象 ID `eh`（`side`=mine/other/all） |
+| `rw_tactical_map` | 读 | 主战术态势：友军/敌军/中立对象、坐标网格、兵种构成、与上次查询相比的动态变化 |
+| `rw_screenshot` | 读 | 按需返回真实游戏窗口截图（MCP image）；不自动轮询、不主动切换焦点 |
+| `rw_units` | 读 | 单位坐标 + 稳定对象 ID `eh`（`side`=mine/other/all；`neutral=1` 单独返回中立对象） |
 | `rw_panel` | 读 | 当前选中单位的面板动作（名字 + 说明） |
 | `rw_buildmenu` | 读 | **原生枚举建造菜单**（`index/name/desc/price`），不依赖分辨率 |
 | `rw_missions` | 读 | 战役关卡清单 |
@@ -97,6 +99,13 @@ node tools/mcp-test.mjs     # 顺带验证 rw_playbook / rw_panel_map
 | `rw_records_list` | 读 | 记录文件列表 |
 | `rw_summarize` | 读 | 记录摘要（按键/点击/经济/战斗/UI/选中） |
 | `rw_timeline` | 读 | 合并时间线 |
+
+## 战场感知
+
+- `rw_tactical_map` 是主要数值态势入口：一次合并读取 `rw_state` + `rw_units`，生成按世界像素划分的空间网格、友军/敌军/中立兵种分布、观察到的坐标范围，以及和上次调用相比的单位出现、消失、移动、受伤和修复变化。
+- `rw_tactical_map` 只在 AI 请求时计算；不后台轮询，不自动附带图片。可用 `cellSize` 调整网格分辨率。
+- `rw_screenshot` 是独立的可选视觉检查。它将当前 RWPP 客户端窗口图像作为 MCP image 返回，不会主动将游戏窗口切到前台。建议只在需要辨认地形、UI、遮挡或核对当前画面时调用。
+- 当前已验证的 RWPP 1.6.2 API 尚未提供经确认的地图边界、逐 tile 地形/通行性或敌方迷雾可见性字段。空间网格不是地形图；敌方对象坐标也不能默认等同于玩家当前能看见的目标。
 
 ## 探针接口
 
@@ -123,6 +132,9 @@ node tools/mcp-test.mjs     # 顺带验证 rw_playbook / rw_panel_map
 - 合成点击要求游戏窗口在前台且尺寸未变；失焦或 ESC 菜单打开时画面冻结、点击无效。
 - **一座建筑只有一条生产队列**，Ctrl+点击只是往同一条队里塞 10 个；要提速得用建造者多造几座工厂。
 - 面板格子坐标不能跨面板复用，每次用 `rw_panel_map` 现算。
+- `rw_tactical_map` 的 observedBounds 只是当前返回对象的位置范围，不是完整地图边界；当前 probe 尚未解码水域、悬崖、建筑阻挡、资源池等逐 tile 信息。
+- 敌方实体的 fog-of-war 可见性没有经过验证；AI 应结合当前窗口截图/游戏可见信息判断能否实际观察到敌人。
+- `rw_screenshot` 使用 Windows `PrintWindow` 捕获 RWPP 客户端区；若系统/渲染器拒绝该捕获，会明确报错，不会擅自切换前台或截取其他窗口。
 
 ## 文档
 

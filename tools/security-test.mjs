@@ -20,6 +20,7 @@ let requestCount = 0
 let challengeCount = 0
 let spoofChallenge = false
 let tamperTarget = false
+let tacticalRevision = 0
 const pendingChallenges = new Map()
 const probe = createServer((req, res) => {
   if (req.url === '/challenge') {
@@ -53,7 +54,23 @@ const probe = createServer((req, res) => {
   requestCount += 1
   receivedAuth = req.headers.authorization || null
   res.writeHead(200, { 'content-type': 'application/json' })
-  res.end(JSON.stringify({ ok: true, path: req.url }))
+  if (req.url === '/state') {
+    res.end(JSON.stringify({ ok: true, map: { name: 'fixture-map' }, cam: [10, 20], zoom: 1, eco: { team: 1 } }))
+  } else if (req.url.startsWith('/units?')) {
+    res.end(JSON.stringify({
+      ok: true,
+      myTeam: 1,
+      mineCount: 1,
+      otherCount: 1,
+      neutralCount: 1,
+      truncated: { mine: false, others: false, neutral: false },
+      mine: [{ eh: 101, type: 'Builder', team: 1, x: 100, y: 100, hp: 80, ownerKnown: true }],
+      others: [{ eh: 202, type: 'Tank', team: 2, x: tacticalRevision ? 900 : 840, y: 100, hp: tacticalRevision ? 60 : 100, ownerKnown: true }],
+      neutral: [{ eh: 303, type: 'Tree', team: -1, x: 400, y: 300, hp: 10, ownerKnown: false }]
+    }))
+  } else {
+    res.end(JSON.stringify({ ok: true, path: req.url }))
+  }
 })
 
 function send(child, message) {
@@ -115,15 +132,38 @@ try {
     send(child, { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'rw_probe_ping', arguments: {} } })
     const spoofedServer = await waitForReply(replies, 8)
     spoofChallenge = false
+    // The structured tactical tool combines trusted numeric telemetry.
+    send(child, { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'rw_tactical_map', arguments: {} } })
+    const tacticalFirst = await waitForReply(replies, 10)
+    const firstMap = JSON.parse(tacticalFirst.result.content[0].text)
+    assert.equal(firstMap.changesSincePreviousCall.baseline, true)
+    assert.equal(firstMap.layers.neutral.count, 1)
+    assert.ok(firstMap.grid.some((cell) => cell.hostile.count === 1))
+    tacticalRevision = 1
+    send(child, { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'rw_tactical_map', arguments: {} } })
+    const tacticalSecond = await waitForReply(replies, 11)
+    const secondMap = JSON.parse(tacticalSecond.result.content[0].text)
+    assert.equal(secondMap.changesSincePreviousCall.baseline, false)
+    assert.ok(secondMap.changesSincePreviousCall.returned.some((event) => event.kind === 'moved'))
+    assert.ok(secondMap.changesSincePreviousCall.returned.some((event) => event.kind === 'damaged'))
+
+    // Screenshot remains optional; generic Linux CI must fail safely before calling PowerShell.
+    send(child, { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'rw_screenshot', arguments: {} } })
+    const screenshotUnsupported = await waitForReply(replies, 12)
+    assert.equal(screenshotUnsupported.result.isError, true)
+    assert.ok(screenshotUnsupported.result.content[0].text.includes('Windows'))
+
     fs.unlinkSync(path.join(tokenDir, 'probe.token'))
     send(child, { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'rw_probe_ping', arguments: {} } })
     const missingToken = await waitForReply(replies, 9)
     assert.equal(init.result.serverInfo.name, 'rusted-warfare')
     assert.ok(list.result.tools.some((tool) => tool.name === 'rw_act'))
+    assert.ok(list.result.tools.some((tool) => tool.name === 'rw_tactical_map'))
+    assert.ok(list.result.tools.some((tool) => tool.name === 'rw_screenshot'))
     assert.ok(!list.result.tools.some((tool) => tool.name === 'rw_maintain'))
     assert.equal(receivedAuth, null, 'the raw token must never be sent over HTTP')
-    assert.equal(validProofCount, 2, 'valid requests must carry a valid HMAC bound to the exact method and path')
-    assert.equal(requestCount, 2, 'only valid tool calls may reach the protected HTTP routes')
+    assert.equal(validProofCount, 6, 'all probe calls must carry a valid HMAC proof')
+    assert.equal(requestCount, 6, 'only authenticated probe calls may reach protected routes')
     assert.equal(ping.result.content[0].text.includes('"ok": true'), true)
     assert.equal(validSpawn.result.content[0].text.includes('/act?do=spawn'), true)
     assert.equal(invalidAction.result.isError, true)
@@ -132,12 +172,12 @@ try {
     assert.equal(tamperedPath.result.content[0].text.includes('Probe HTTP 401'), true)
     assert.equal(spoofedServer.result.isError, true, 'a fake process on the loopback port must fail server authentication')
     assert.equal(spoofedServer.result.content[0].text.includes('invalid server proof'), true)
-    assert.equal(requestCount, 2, 'invalid server proofs must not reach protected routes')
     assert.equal(missingToken.result.isError, true)
     assert.equal(missingToken.result.content[0].text.includes('Probe token missing'), true)
-    assert.equal(challengeCount, 4, 'missing-token calls must not initiate a handshake')
-    assert.equal(requestCount, 2, 'missing-token calls must not reach the HTTP probe')
-    process.stdout.write('Security smoke tests passed.\n')
+    assert.equal(challengeCount, 8, 'missing-token and screenshot calls must not initiate a handshake')
+    assert.equal(requestCount, 6, 'missing-token calls must not reach the HTTP probe')
+    process.stdout.write('Security and tactical-awareness smoke tests passed.\\n')
+
   } finally {
     child.kill()
   }

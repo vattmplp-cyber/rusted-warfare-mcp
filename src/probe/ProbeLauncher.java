@@ -324,8 +324,11 @@ public final class ProbeLauncher extends ExtensionLauncher {
                 double ownHp = 0;
                 int enemyCount = 0;
                 double enemyHp = 0;
+                int neutralCount = 0;
+                double neutralHp = 0;
                 Map<String, Object> byType = new LinkedHashMap<>();
                 Map<String, Object> enemyTeams = new LinkedHashMap<>();
+                Map<String, Object> neutralByType = new LinkedHashMap<>();
                 if (all != null) {
                     for (Object o : all) {
                         if (!(o instanceof io.github.rwpp.game.units.GameUnit)) continue;
@@ -333,8 +336,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
                         int team;
                         try {
                             io.github.rwpp.game.Player p = u.getPlayer();
-                            if (p == null) continue;
-                            team = p.getTeam();
+                            team = p == null ? -1 : p.getTeam();
                         } catch (Throwable t) {
                             continue;
                         }
@@ -342,6 +344,14 @@ public final class ProbeLauncher extends ExtensionLauncher {
                         try {
                             hp = u.getHealth();
                         } catch (Throwable ignored) {
+                        }
+                        if (team < 0) {
+                            neutralCount++;
+                            neutralHp += hp;
+                            String name = unitTypeName(u);
+                            Object prev = neutralByType.get(name);
+                            neutralByType.put(name, (prev instanceof Number ? ((Number) prev).intValue() : 0) + 1);
+                            continue;
                         }
                         boolean mine = myTeam != null && team == myTeam;
                         if (mine) {
@@ -375,8 +385,13 @@ public final class ProbeLauncher extends ExtensionLauncher {
                 enemy.put("count", enemyCount);
                 enemy.put("hp", Math.round(enemyHp));
                 enemy.put("byTeam", enemyTeams);
+                Map<String, Object> neutral = new LinkedHashMap<>();
+                neutral.put("count", neutralCount);
+                neutral.put("hp", Math.round(neutralHp));
+                neutral.put("byType", neutralByType);
                 out.put("own", own);
                 out.put("enemy", enemy);
+                out.put("neutral", neutral);
                 out.put("cam", List.of(round(world.getCameraX()), round(world.getCameraY())));
                 out.put("zoom", round(world.getZoom()));
             }
@@ -745,7 +760,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
         if (game == null) return mapOf("ok", false, "error", "拿不到 Game 实例");
         io.github.rwpp.game.world.World world = game.getWorld();
         if (world == null) return mapOf("ok", false, "error", "对局未就绪");
-        boolean skipNeutral = !"1".equals(neutral);
+        boolean includeNeutral = "1".equals(neutral);
         Integer myTeam = null;
         try {
             io.github.rwpp.game.GameRoom room = game.getGameRoom();
@@ -755,22 +770,36 @@ public final class ProbeLauncher extends ExtensionLauncher {
         }
         List<Object> mine = new ArrayList<>();
         List<Object> others = new ArrayList<>();
+        List<Object> neutrals = new ArrayList<>();
+        int mineTotal = 0;
         int otherTotal = 0;
+        int neutralTotal = 0;
         Map<String, Object> teamCounts = new LinkedHashMap<>();
         List<?> all = world.getAllObject();
         if (all != null) {
             for (Object o : all) {
                 if (!(o instanceof io.github.rwpp.game.units.GameUnit)) continue;
                 io.github.rwpp.game.units.GameUnit u = (io.github.rwpp.game.units.GameUnit) o;
-                int team;
+                io.github.rwpp.game.Player owner;
                 try {
-                    if (u.getPlayer() == null) continue;
-                    team = u.getPlayer().getTeam();
+                    owner = u.getPlayer();
                 } catch (Throwable t) {
                     continue;
                 }
+                int team;
+                if (owner == null) {
+                    team = -1;
+                } else {
+                    try {
+                        team = owner.getTeam();
+                    } catch (Throwable t) {
+                        continue;
+                    }
+                }
+                if (team < 0 && !includeNeutral) continue;
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("team", team);
+                item.put("ownerKnown", owner != null);
                 item.put("type", unitTypeName(u));
                 item.put("x", Math.round(u.getX()));
                 item.put("y", Math.round(u.getY()));
@@ -783,26 +812,36 @@ public final class ProbeLauncher extends ExtensionLauncher {
                     }
                 } catch (Throwable ignored) { }
                 boolean isMine = myTeam != null && team == myTeam;
-                if (!isMine && skipNeutral && team < 0) continue;
-                if (isMine) {
-                    if (mine.size() < 200) mine.add(item);
+                if (team < 0) {
+                    neutralTotal += 1;
+                    if (!"mine".equals(side) && neutrals.size() < 500) neutrals.add(item);
+                } else if (isMine) {
+                    mineTotal += 1;
+                    if (!"other".equals(side) && mine.size() < 500) mine.add(item);
                 } else {
                     otherTotal += 1;
                     String tk = "t" + team;
                     Object prev = teamCounts.get(tk);
                     teamCounts.put(tk, (prev instanceof Number ? ((Number) prev).intValue() : 0) + 1);
-                    if (!"mine".equals(side) && others.size() < 200) others.add(item);
+                    if (!"mine".equals(side) && others.size() < 500) others.add(item);
                 }
             }
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("myTeam", myTeam);
-        out.put("mineCount", mine.size());
+        out.put("mineCount", mineTotal);
         out.put("otherCount", otherTotal);
+        out.put("neutralCount", neutralTotal);
         out.put("otherByTeam", teamCounts);
+        out.put("truncated", mapOf(
+                "mine", mineTotal > mine.size(),
+                "others", otherTotal > others.size(),
+                "neutral", neutralTotal > neutrals.size()
+        ));
         if (!"other".equals(side)) out.put("mine", mine);
         if (!"mine".equals(side)) out.put("others", others);
+        if (includeNeutral && !"mine".equals(side)) out.put("neutral", neutrals);
         return out;
     }
 

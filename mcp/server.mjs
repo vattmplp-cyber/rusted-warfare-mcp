@@ -33,6 +33,10 @@ const NODE = process.execPath
 const SERVER_INFO = { name: 'rusted-warfare', version: '1.0.0' }
 const PROTOCOL = '2024-11-05'
 
+// Tactical diffs are local to this MCP process and update only when requested.
+// Screenshots are never polled or attached automatically.
+let previousTactical = null
+
 function readProbeToken() {
   let token
   try {
@@ -140,6 +144,143 @@ function errorResult(message) {
   return { content: [{ type: 'text', text: message }], isError: true }
 }
 
+function finiteNumber(value) {
+  const number = Number(value)
+  return Number.isFinite(number) ? number : null
+}
+
+function makeTacticalMap(state, units, cellSize) {
+  const mine = Array.isArray(units.mine) ? units.mine : []
+  const hostile = Array.isArray(units.others) ? units.others : []
+  const neutral = Array.isArray(units.neutral) ? units.neutral : []
+  const entities = []
+  const append = (items, allegiance) => {
+    for (const item of items) {
+      const x = finiteNumber(item.x)
+      const y = finiteNumber(item.y)
+      if (x === null || y === null) continue
+      entities.push({
+        id: item.eh === undefined || item.eh === null ? null : String(item.eh),
+        type: String(item.type || 'unknown'),
+        team: finiteNumber(item.team),
+        allegiance,
+        x,
+        y,
+        hp: finiteNumber(item.hp),
+        ownerKnown: item.ownerKnown !== false,
+      })
+    }
+  }
+  append(mine, 'friendly')
+  append(hostile, 'hostile')
+  append(neutral, 'neutral')
+
+  const layers = {
+    friendly: { count: units.mineCount ?? mine.length, returned: mine.length, byType: {} },
+    hostile: { count: units.otherCount ?? hostile.length, returned: hostile.length, byType: {}, byTeam: {} },
+    neutral: { count: units.neutralCount ?? neutral.length, returned: neutral.length, byType: {} },
+  }
+  const cells = new Map()
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity
+  for (const entity of entities) {
+    minX = Math.min(minX, entity.x); minY = Math.min(minY, entity.y)
+    maxX = Math.max(maxX, entity.x); maxY = Math.max(maxY, entity.y)
+    const layer = layers[entity.allegiance]
+    layer.byType[entity.type] = (layer.byType[entity.type] || 0) + 1
+    if (entity.allegiance === 'hostile' && entity.team !== null) {
+      const teamKey = String(entity.team)
+      layer.byTeam[teamKey] = (layer.byTeam[teamKey] || 0) + 1
+    }
+    const cx = Math.floor(entity.x / cellSize)
+    const cy = Math.floor(entity.y / cellSize)
+    const key = cx + ',' + cy
+    let cell = cells.get(key)
+    if (!cell) {
+      cell = {
+        cellX: cx,
+        cellY: cy,
+        worldRect: { left: cx * cellSize, top: cy * cellSize, right: (cx + 1) * cellSize, bottom: (cy + 1) * cellSize },
+        friendly: { count: 0, byType: {} },
+        hostile: { count: 0, byType: {} },
+        neutral: { count: 0, byType: {} },
+      }
+      cells.set(key, cell)
+    }
+    const local = cell[entity.allegiance]
+    local.count++
+    local.byType[entity.type] = (local.byType[entity.type] || 0) + 1
+  }
+
+  const truncated = units.truncated || {}
+  const session = String(state.map?.name || state.room?.displayMapName || 'unknown-map') +
+    '|team=' + String(units.myTeam ?? state.eco?.team ?? 'unknown-team')
+  const currentById = new Map(entities.filter(e => e.id !== null).map(e => [e.id, e]))
+  const changes = []
+  const baseline = !previousTactical || previousTactical.session !== session
+  if (!baseline) {
+    for (const [id, current] of currentById) {
+      const old = previousTactical.byId.get(id)
+      if (!old) {
+        changes.push({ kind: 'appeared', id, type: current.type, team: current.team, allegiance: current.allegiance, at: { x: current.x, y: current.y }, hp: current.hp })
+        continue
+      }
+      if (old.allegiance !== current.allegiance || old.team !== current.team) {
+        changes.push({ kind: 'teamChanged', id, type: current.type, fromTeam: old.team, toTeam: current.team })
+      }
+      const dx = current.x - old.x
+      const dy = current.y - old.y
+      if (Math.hypot(dx, dy) >= 32) {
+        changes.push({ kind: 'moved', id, type: current.type, team: current.team, from: { x: old.x, y: old.y }, to: { x: current.x, y: current.y }, distance: Math.round(Math.hypot(dx, dy)) })
+      }
+      if (old.hp !== null && current.hp !== null && old.hp !== current.hp) {
+        changes.push({ kind: current.hp < old.hp ? 'damaged' : 'repaired', id, type: current.type, team: current.team, hpBefore: old.hp, hpAfter: current.hp, at: { x: current.x, y: current.y } })
+      }
+    }
+    for (const [id, old] of previousTactical.byId) {
+      if (currentById.has(id)) continue
+      const mayBeTruncated = old.allegiance === 'friendly' ? truncated.mine :
+        old.allegiance === 'hostile' ? truncated.others : truncated.neutral
+      if (!mayBeTruncated) {
+        changes.push({ kind: 'disappeared', id, type: old.type, team: old.team, allegiance: old.allegiance, lastKnownAt: { x: old.x, y: old.y } })
+      }
+    }
+  }
+  previousTactical = { session, byId: currentById }
+  const changesReturned = changes.slice(0, 100)
+  const observedBounds = entities.length ? { minX, minY, maxX, maxY, complete: false } : null
+  const camera = Array.isArray(state.cam) ? { x: finiteNumber(state.cam[0]), y: finiteNumber(state.cam[1]), zoom: finiteNumber(state.zoom) } : null
+  return {
+    capturedAt: new Date().toISOString(),
+    map: state.map || state.room || null,
+    myTeam: units.myTeam ?? state.eco?.team ?? null,
+    camera,
+    coordinateSystem: { unit: 'world pixels', gridOrigin: { x: 0, y: 0 }, cellSize },
+    observedBounds,
+    totals: {
+      friendly: units.mineCount ?? mine.length,
+      hostile: units.otherCount ?? hostile.length,
+      neutral: units.neutralCount ?? neutral.length,
+      returnedEntities: entities.length,
+    },
+    layers,
+    grid: [...cells.values()].sort((a, b) => a.cellY - b.cellY || a.cellX - b.cellX),
+    entities,
+    changesSincePreviousCall: {
+      baseline,
+      detected: changes.length,
+      returned: changesReturned,
+      truncated: changes.length > changesReturned.length,
+    },
+    completeness: {
+      mapDimensions: 'not exposed by the currently verified RWPP 1.6.2 probe API',
+      terrainAndPassability: 'not decoded yet; grid cells describe observed entities, not land/water/pathing',
+      fogOfWar: 'enemy object visibility is not verified by the current probe; treat hostile coordinates as unconfirmed until visually observed',
+      neutralObjects: 'only neutral objects represented by GameUnit in World.getAllObject() can be included',
+      entityCap: 'up to 500 entities per allegiance are returned by the Java probe',
+    },
+  }
+}
+
 const TOOLS = [
   {
     name: 'rw_probe_ping',
@@ -149,6 +290,22 @@ const TOOLS = [
   {
     name: 'rw_state',
     description: '读取战局快照：是否局内、资金/收入、我方兵种构成、敌方分队伍、地图、UI 面板、选中明细、相机缩放。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  },
+  {
+    name: 'rw_tactical_map',
+    description: '读取结构化战场态势：友军/敌军/中立单位坐标、兵种构成、空间网格、相机信息，以及与上次查询相比的出现/消失/移动/受伤/修复变化。它是主要的数值态势工具；地图地形与敌方迷雾可见性会明确标为未验证。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cellSize: { type: 'integer', minimum: 128, maximum: 2048, default: 512 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'rw_screenshot',
+    description: '按需获取当前 RWPP 游戏窗口的真实截图并作为 MCP image 返回。它是可选的视觉辅助，不会自动在每次状态查询时触发，也不会主动切换游戏窗口焦点。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -277,6 +434,48 @@ async function callTool(name, args = {}) {
       const r = await probe('/state')
       if (!r.ok) return errorResult('探针没应答：' + r.error)
       return textResult(r.data)
+    }
+    case 'rw_tactical_map': {
+      const cellSize = args.cellSize === undefined ? 512 : Number(args.cellSize)
+      if (!Number.isInteger(cellSize) || cellSize < 128 || cellSize > 2048) {
+        return errorResult('cellSize 必须是 128 到 2048 之间的整数（世界像素）')
+      }
+      const [state, units] = await Promise.all([
+        probe('/state', 8000),
+        probe('/units?side=all&neutral=1', 8000),
+      ])
+      if (!state.ok) return errorResult('无法读取战局状态：' + state.error)
+      if (!units.ok) return errorResult('无法读取单位态势：' + units.error)
+      return textResult(makeTacticalMap(state.data || {}, units.data || {}, cellSize))
+    }
+    case 'rw_screenshot': {
+      if (process.platform !== 'win32') return errorResult('rw_screenshot 当前仅支持 Windows RWPP 桌面窗口')
+      const script = path.join(TOOLS_DIR, 'capture_win.ps1')
+      if (!fs.existsSync(script)) return errorResult('截图脚本不存在：' + script)
+      const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rwpp-mcp-shot-'))
+      const output = path.join(tempDir, 'rwpp-window.png')
+      try {
+        const result = await runPowerShell(script, ['-Out', output], 15000)
+        if (!result.ok) return errorResult((result.stdout || '') + (result.stderr || '') || '截图进程失败')
+        if ((result.stdout || '').includes('NO_RWPP_WINDOW')) return errorResult('找不到可见的 RWPP 游戏窗口')
+        if ((result.stdout || '').includes('PRINTWINDOW_FAIL')) return errorResult('Windows PrintWindow 无法捕获游戏窗口；未切换焦点，也未改用可能截到其他窗口的桌面截图')
+        if (!fs.existsSync(output)) return errorResult('截图脚本没有生成图像文件')
+        const stat = fs.statSync(output)
+        if (stat.size < 24 || stat.size > 12 * 1024 * 1024) return errorResult('截图大小异常：' + stat.size + ' bytes（允许 24 bytes 到 12 MiB）')
+        const buffer = fs.readFileSync(output)
+        const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+        if (!buffer.subarray(0, 8).equals(signature)) return errorResult('截图不是有效 PNG 图像')
+        const width = buffer.readUInt32BE(16)
+        const height = buffer.readUInt32BE(20)
+        return {
+          content: [
+            { type: 'text', text: 'RWPP client-area screenshot ' + width + 'x' + height + '. Captured on demand without intentionally changing window focus; use as supplementary visual context, not as the primary telemetry feed.' },
+            { type: 'image', data: buffer.toString('base64'), mimeType: 'image/png' },
+          ],
+        }
+      } finally {
+        try { fs.rmSync(tempDir, { recursive: true, force: true }) } catch { }
+      }
     }
     case 'rw_units': {
       const side = args.side || 'all'
