@@ -21,17 +21,37 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.ByteArrayInputStream;
+import java.util.StringTokenizer;
+import java.util.TreeMap;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.InflaterInputStream;
+import javax.xml.XMLConstants;
+import javax.xml.parsers.DocumentBuilderFactory;
+import org.w3c.dom.Document;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
+import org.w3c.dom.NodeList;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * RWPP 只读探针 + 操作记录器（1.6.2）。
@@ -43,11 +63,16 @@ public final class ProbeLauncher extends ExtensionLauncher {
     private static final String BUILD_TAG = "2026-11-03-native";
     private static final long SAMPLE_MS = 200;
     private static final long HEARTBEAT_MS = 5000;
+    private static final int MAX_MAP_XML_BYTES = 32 * 1024 * 1024;
+    private static final int MAX_MAP_CELLS = 1_000_000;
+    private static final int MAX_MAP_GRID_RUNS = 25_000;
 
     private static final Object WRITE_LOCK = new Object();
     private static BufferedWriter writer;
     private static File sessionFile;
     private static volatile int eventCount = 0;
+    private static volatile String authToken;
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> CHALLENGES = new java.util.concurrent.ConcurrentHashMap<>();
 
     private final long startedAt = System.currentTimeMillis();
     private volatile int port = DEFAULT_PORT;
@@ -124,10 +149,13 @@ public final class ProbeLauncher extends ExtensionLauncher {
                     new kotlin.jvm.functions.Function2<KeyboardEvent, Object, Object>() {
                         @Override
                         public Object invoke(KeyboardEvent e, Object cont) {
-                            Map<String, Object> m = new LinkedHashMap<>();
-                            m.put("keyCode", e.getKeyCode());
-                            m.put("key", keyName(e.getKeyCode()));
-                            recordEvent("key", m);
+                            // Keystroke logging is opt-in because keys may contain chat text.
+                            if (envEnabled("RWPP_PROBE_RECORD_KEYS")) {
+                                Map<String, Object> m = new LinkedHashMap<>();
+                                m.put("keyCode", e.getKeyCode());
+                                m.put("key", keyName(e.getKeyCode()));
+                                recordEvent("key", m);
+                            }
                             return kotlin.Unit.INSTANCE;
                         }
                     });
@@ -136,10 +164,8 @@ public final class ProbeLauncher extends ExtensionLauncher {
                     new kotlin.jvm.functions.Function2<ChatMessageEvent, Object, Object>() {
                         @Override
                         public Object invoke(ChatMessageEvent e, Object cont) {
-                            Map<String, Object> m = new LinkedHashMap<>();
-                            m.put("sender", e.getSender());
-                            m.put("message", e.getMessage());
-                            recordEvent("chat", m);
+                            // Never persist player names or chat contents.
+                            recordEvent("chat", null);
                             return kotlin.Unit.INSTANCE;
                         }
                     });
@@ -210,6 +236,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
             while (true) {
                 try {
                     Map<String, Object> now = sample();
+                    if (!envEnabled("RWPP_PROBE_RECORD_CURSOR")) now.remove("cursor");
                     long t0 = System.currentTimeMillis();
                     boolean changed = last == null || !now.equals(last);
                     if (changed || t0 - lastBeat >= HEARTBEAT_MS) {
@@ -311,8 +338,11 @@ public final class ProbeLauncher extends ExtensionLauncher {
                 double ownHp = 0;
                 int enemyCount = 0;
                 double enemyHp = 0;
+                int neutralCount = 0;
+                double neutralHp = 0;
                 Map<String, Object> byType = new LinkedHashMap<>();
                 Map<String, Object> enemyTeams = new LinkedHashMap<>();
+                Map<String, Object> neutralByType = new LinkedHashMap<>();
                 if (all != null) {
                     for (Object o : all) {
                         if (!(o instanceof io.github.rwpp.game.units.GameUnit)) continue;
@@ -320,8 +350,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
                         int team;
                         try {
                             io.github.rwpp.game.Player p = u.getPlayer();
-                            if (p == null) continue;
-                            team = p.getTeam();
+                            team = p == null ? -1 : p.getTeam();
                         } catch (Throwable t) {
                             continue;
                         }
@@ -329,6 +358,14 @@ public final class ProbeLauncher extends ExtensionLauncher {
                         try {
                             hp = u.getHealth();
                         } catch (Throwable ignored) {
+                        }
+                        if (team < 0) {
+                            neutralCount++;
+                            neutralHp += hp;
+                            String name = unitTypeName(u);
+                            Object prev = neutralByType.get(name);
+                            neutralByType.put(name, (prev instanceof Number ? ((Number) prev).intValue() : 0) + 1);
+                            continue;
                         }
                         boolean mine = myTeam != null && team == myTeam;
                         if (mine) {
@@ -362,8 +399,13 @@ public final class ProbeLauncher extends ExtensionLauncher {
                 enemy.put("count", enemyCount);
                 enemy.put("hp", Math.round(enemyHp));
                 enemy.put("byTeam", enemyTeams);
+                Map<String, Object> neutral = new LinkedHashMap<>();
+                neutral.put("count", neutralCount);
+                neutral.put("hp", Math.round(neutralHp));
+                neutral.put("byType", neutralByType);
                 out.put("own", own);
                 out.put("enemy", enemy);
+                out.put("neutral", neutral);
                 out.put("cam", List.of(round(world.getCameraX()), round(world.getCameraY())));
                 out.put("zoom", round(world.getZoom()));
             }
@@ -485,30 +527,501 @@ public final class ProbeLauncher extends ExtensionLauncher {
         return out;
     }
 
+    private static byte[] readBounded(InputStream input, int limit) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        int total = 0;
+        int read;
+        while ((read = input.read(buffer)) != -1) {
+            total += read;
+            if (total > limit) throw new IOException("input exceeds " + limit + " bytes");
+            out.write(buffer, 0, read);
+        }
+        return out.toByteArray();
+    }
+
+    private static int intAttr(Element element, String name, int fallback) {
+        try { return Integer.parseInt(element.getAttribute(name)); }
+        catch (Throwable ignored) { return fallback; }
+    }
+
+    private static float floatAttr(Element element, String name, float fallback) {
+        try {
+            float value = Float.parseFloat(element.getAttribute(name));
+            return Float.isFinite(value) ? value : fallback;
+        } catch (Throwable ignored) { return fallback; }
+    }
+
+    private static Element directChild(Element parent, String name) {
+        if (parent == null) return null;
+        NodeList nodes = parent.getChildNodes();
+        for (int i = 0; i < nodes.getLength(); i++) {
+            Node node = nodes.item(i);
+            if (node instanceof Element && name.equals(((Element) node).getTagName())) return (Element) node;
+        }
+        return null;
+    }
+
+    private static List<Element> directChildren(Element parent, String name) {
+        List<Element> result = new ArrayList<>();
+        if (parent == null) return result;
+        NodeList nodes = parent.getChildNodes();
+        for (int i = 0; i < nodes.getLength(); i++) {
+            Node node = nodes.item(i);
+            if (node instanceof Element && (name == null || name.equals(((Element) node).getTagName()))) {
+                result.add((Element) node);
+            }
+        }
+        return result;
+    }
+
+    private static Map<String, String> tmxProperties(Element parent) {
+        Map<String, String> properties = new LinkedHashMap<>();
+        Element holder = directChild(parent, "properties");
+        if (holder == null) return properties;
+        for (Element property : directChildren(holder, "property")) {
+            if (properties.size() >= 64) break;
+            String name = property.getAttribute("name");
+            if (name == null || name.isEmpty()) continue;
+            String value = property.hasAttribute("value") ? property.getAttribute("value") : property.getTextContent();
+            if (value != null && value.length() > 1024) value = value.substring(0, 1024);
+            properties.put(name, value == null ? "" : value);
+        }
+        return properties;
+    }
+
+    private static List<Map<String, Object>> parseTmxTilesets(Element root, Map<Long, Map<String, Object>> tileLookup) {
+        List<Map<String, Object>> output = new ArrayList<>();
+        for (Element element : directChildren(root, "tileset")) {
+            long firstGid = 0;
+            try { firstGid = Long.parseLong(element.getAttribute("firstgid")); } catch (Throwable ignored) { }
+            String name = element.getAttribute("name");
+            String source = element.getAttribute("source");
+            Map<Integer, Map<String, String>> tileProperties = new LinkedHashMap<>();
+            for (Element tile : directChildren(element, "tile")) {
+                int localId = intAttr(tile, "id", -1);
+                if (localId >= 0) {
+                    Map<String, String> properties = tmxProperties(tile);
+                    if (!properties.isEmpty()) tileProperties.put(localId, properties);
+                }
+            }
+            Map<String, Object> descriptor = mapOf(
+                    "firstGid", firstGid,
+                    "name", name,
+                    "source", source.isEmpty() ? null : source,
+                    "tileWidth", intAttr(element, "tilewidth", 0),
+                    "tileHeight", intAttr(element, "tileheight", 0),
+                    "tileCount", intAttr(element, "tilecount", 0),
+                    "embeddedTilePropertyCount", tileProperties.size()
+            );
+            output.add(descriptor);
+            Map<String, Object> internal = new LinkedHashMap<>();
+            internal.put("firstGid", firstGid);
+            internal.put("name", name.isEmpty() ? source : name);
+            internal.put("source", source);
+            internal.put("properties", tileProperties);
+            tileLookup.put(firstGid, internal);
+        }
+        output.sort((a, b) -> Long.compare(((Number) a.get("firstGid")).longValue(),
+                ((Number) b.get("firstGid")).longValue()));
+        return output;
+    }
+
+    private static long[] decodeTmxLayer(Element layer, int width, int height) throws Exception {
+        long expected = (long) width * (long) height;
+        if (width <= 0 || height <= 0 || expected > MAX_MAP_CELLS) {
+            throw new IOException("layer dimensions are invalid or exceed " + MAX_MAP_CELLS + " tiles");
+        }
+        Element data = directChild(layer, "data");
+        if (data == null) throw new IOException("layer has no data element");
+        if (!directChildren(data, "chunk").isEmpty()) throw new IOException("infinite/chunked layers are not supported yet");
+        String encoding = data.getAttribute("encoding");
+        String compression = data.getAttribute("compression");
+        long[] gids;
+        if ("csv".equalsIgnoreCase(encoding)) {
+            StringTokenizer tokens = new StringTokenizer(data.getTextContent(), ", \r\n\t");
+            if (tokens.countTokens() > MAX_MAP_CELLS) throw new IOException("too many CSV tile entries");
+            gids = new long[tokens.countTokens()];
+            for (int i = 0; i < gids.length; i++) gids[i] = Long.parseLong(tokens.nextToken()) & 0x1fffffffL;
+        } else if ("base64".equalsIgnoreCase(encoding)) {
+            byte[] encoded = java.util.Base64.getMimeDecoder().decode(data.getTextContent());
+            InputStream compressed = new ByteArrayInputStream(encoded);
+            if ("zlib".equalsIgnoreCase(compression)) compressed = new InflaterInputStream(compressed);
+            else if ("gzip".equalsIgnoreCase(compression)) compressed = new GZIPInputStream(compressed);
+            else if (compression != null && !compression.isEmpty()) throw new IOException("unsupported TMX compression: " + compression);
+            byte[] bytes;
+            try (InputStream decoded = compressed) {
+                bytes = readBounded(decoded, MAX_MAP_CELLS * 4);
+            }
+            if ((bytes.length & 3) != 0) throw new IOException("tile byte count is not divisible by 4");
+            java.nio.ByteBuffer buffer = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            gids = new long[bytes.length / 4];
+            for (int i = 0; i < gids.length; i++) gids[i] = Integer.toUnsignedLong(buffer.getInt()) & 0x1fffffffL;
+        } else if (encoding == null || encoding.isEmpty()) {
+            List<Element> tiles = directChildren(data, "tile");
+            if (tiles.size() > MAX_MAP_CELLS) throw new IOException("too many XML tile entries");
+            gids = new long[tiles.size()];
+            for (int i = 0; i < gids.length; i++) {
+                try { gids[i] = Long.parseLong(tiles.get(i).getAttribute("gid")) & 0x1fffffffL; }
+                catch (Throwable ignored) { gids[i] = 0; }
+            }
+        } else {
+            throw new IOException("unsupported TMX encoding: " + encoding);
+        }
+        if (gids.length != expected) {
+            throw new IOException("decoded tile count " + gids.length + " does not match layer dimensions " + expected);
+        }
+        return gids;
+    }
+
+    private static Map<String, Object> tileLegend(long gid, List<Map<String, Object>> tilesets,
+                                                   Map<Long, Map<String, Object>> tileLookup) {
+        Map<String, Object> legend = new LinkedHashMap<>();
+        legend.put("gid", gid);
+        Map<String, Object> selected = null;
+        long selectedFirst = -1;
+        for (Map<String, Object> tileset : tilesets) {
+            long first = ((Number) tileset.get("firstGid")).longValue();
+            if (first <= gid && first > selectedFirst) {
+                selectedFirst = first;
+                selected = tileLookup.get(first);
+            }
+        }
+        if (selected == null) return legend;
+        long localId = gid - selectedFirst;
+        legend.put("tileset", selected.get("name"));
+        legend.put("tileId", localId);
+        Object raw = selected.get("properties");
+        Map<String, String> props = raw instanceof Map
+                ? ((Map<Integer, Map<String, String>>) raw).get((int) localId) : null;
+        if (props != null && !props.isEmpty()) {
+            legend.put("properties", props);
+            List<String> hints = new ArrayList<>();
+            for (String key : props.keySet()) {
+                String lower = key.toLowerCase(java.util.Locale.ROOT);
+                if (java.util.Arrays.asList("water", "water-bridge", "lava", "lava-cliff",
+                        "cliff-soft", "large-cliff", "large-rock", "block-land", "res_pool").contains(lower)) {
+                    hints.add(lower);
+                }
+            }
+            if (!hints.isEmpty()) legend.put("semanticHints", hints);
+        } else if (selected.get("source") != null && !String.valueOf(selected.get("source")).isEmpty()) {
+            legend.put("propertiesStatus", "external tileset referenced; per-tile properties are not embedded in this TMX file");
+        }
+        return legend;
+    }
+
+    private static Map<String, Object> summarizeTmxLayer(Element layer, int mapWidth, int mapHeight,
+                                                          List<Map<String, Object>> tilesets,
+                                                          Map<Long, Map<String, Object>> tileLookup,
+                                                          boolean includeGrid, String requestedLayer) {
+        String name = layer.getAttribute("name");
+        int width = intAttr(layer, "width", mapWidth);
+        int height = intAttr(layer, "height", mapHeight);
+        Map<String, Object> result = mapOf("name", name, "kind", "tile", "widthTiles", width, "heightTiles", height,
+                "properties", tmxProperties(layer), "visible", !"0".equals(layer.getAttribute("visible")));
+        try {
+            long[] gids = decodeTmxLayer(layer, width, height);
+            Map<Long, Integer> counts = new TreeMap<>();
+            int nonEmpty = 0;
+            for (long gid : gids) {
+                if (gid != 0) {
+                    nonEmpty++;
+                    counts.put(gid, counts.getOrDefault(gid, 0) + 1);
+                }
+            }
+            result.put("tileCount", gids.length);
+            result.put("nonEmptyTileCount", nonEmpty);
+            result.put("uniqueGids", counts.size());
+            List<Map<String, Object>> frequencies = new ArrayList<>();
+            List<Map<String, Object>> legend = new ArrayList<>();
+            int added = 0;
+            for (Map.Entry<Long, Integer> entry : counts.entrySet()) {
+                if (added++ >= 128) break;
+                frequencies.add(mapOf("gid", entry.getKey(), "count", entry.getValue()));
+                legend.add(tileLegend(entry.getKey(), tilesets, tileLookup));
+            }
+            result.put("gidCounts", frequencies);
+            result.put("gidCountsTruncated", counts.size() > frequencies.size());
+            result.put("tileLegend", legend);
+            result.put("tileLegendTruncated", counts.size() > legend.size());
+            boolean selected = includeGrid && (requestedLayer == null || requestedLayer.isEmpty() ||
+                    name.equalsIgnoreCase(requestedLayer));
+            if (selected) {
+                List<Object> rows = new ArrayList<>();
+                int totalRuns = 0;
+                boolean truncated = false;
+                for (int y = 0; y < height && !truncated; y++) {
+                    List<Object> runs = new ArrayList<>();
+                    int x = 0;
+                    while (x < width) {
+                        long gid = gids[y * width + x];
+                        int run = 1;
+                        while (x + run < width && gids[y * width + x + run] == gid) run++;
+                        if (totalRuns >= MAX_MAP_GRID_RUNS) {
+                            truncated = true;
+                            break;
+                        }
+                        runs.add(List.of(gid, run));
+                        totalRuns++;
+                        x += run;
+                    }
+                    rows.add(runs);
+                }
+                result.put("rowRuns", rows);
+                result.put("rowRunEncoding", "[[globalTileId, runLength], ...] per tile row, left-to-right");
+                result.put("totalRunsReturned", totalRuns);
+                result.put("gridTruncated", truncated);
+            }
+        } catch (Throwable error) {
+            result.put("dataError", String.valueOf(error.getMessage()));
+            result.put("gridAvailable", false);
+        }
+        return result;
+    }
+
+    private static Map<String, Object> mapLayout(String requestedLayer, boolean includeGrid) {
+        try {
+            io.github.rwpp.game.Game game = gameOrNull();
+            if (game == null) return mapOf("ok", false, "error", "Game instance unavailable");
+            io.github.rwpp.game.GameRoom room = game.getGameRoom();
+            if (room == null || room.getSelectedMap() == null) return mapOf("ok", false, "error", "No active selected map");
+            io.github.rwpp.game.map.GameMap selectedMap = room.getSelectedMap();
+            byte[] xml;
+            try (InputStream input = selectedMap.openInputStream()) {
+                xml = readBounded(input, MAX_MAP_XML_BYTES);
+            }
+            DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+            factory.setNamespaceAware(false);
+            factory.setXIncludeAware(false);
+            factory.setExpandEntityReferences(false);
+            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+            factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
+            factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
+            Document document = factory.newDocumentBuilder().parse(new ByteArrayInputStream(xml));
+            Element root = document.getDocumentElement();
+            if (root == null || !"map".equalsIgnoreCase(root.getTagName())) {
+                return mapOf("ok", false, "error", "Selected map is not a TMX XML map");
+            }
+            int width = intAttr(root, "width", 0);
+            int height = intAttr(root, "height", 0);
+            int tileWidth = intAttr(root, "tilewidth", 0);
+            int tileHeight = intAttr(root, "tileheight", 0);
+            Map<String, Object> map = mapOf(
+                    "name", selectedMap.getMapName(),
+                    "displayName", selectedMap.getMapName(),
+                    "type", String.valueOf(selectedMap.getMapType()),
+                    "orientation", root.getAttribute("orientation"),
+                    "widthTiles", width,
+                    "heightTiles", height,
+                    "tileWidthPx", tileWidth,
+                    "tileHeightPx", tileHeight,
+                    "worldWidthPx", (long) width * tileWidth,
+                    "worldHeightPx", (long) height * tileHeight,
+                    "infinite", "1".equals(root.getAttribute("infinite")),
+                    "properties", tmxProperties(root)
+            );
+            Map<String, Object> fog = mapOf(
+                    "mode", String.valueOf(room.getFogMode()),
+                    "revealedMap", room.getRevealedMap()
+            );
+            Map<Long, Map<String, Object>> tileLookup = new LinkedHashMap<>();
+            List<Map<String, Object>> tilesets = parseTmxTilesets(root, tileLookup);
+            List<Object> layers = new ArrayList<>();
+            List<Object> objectGroups = new ArrayList<>();
+            Object selectedLayerResult = null;
+            List<String> layerNames = new ArrayList<>();
+            int objectCount = 0;
+            boolean objectsTruncated = false;
+            for (Element child : directChildren(root, null)) {
+                String tag = child.getTagName();
+                if ("layer".equals(tag)) {
+                    String name = child.getAttribute("name");
+                    layerNames.add(name);
+                    Map<String, Object> layerResult = summarizeTmxLayer(child, width, height, tilesets, tileLookup,
+                            includeGrid && (requestedLayer == null || requestedLayer.isEmpty() || name.equalsIgnoreCase(requestedLayer)),
+                            requestedLayer);
+                    layers.add(layerResult);
+                    if (includeGrid && (requestedLayer == null || requestedLayer.isEmpty() || name.equalsIgnoreCase(requestedLayer))) {
+                        selectedLayerResult = layerResult;
+                    }
+                } else if ("objectgroup".equals(tag)) {
+                    String groupName = child.getAttribute("name");
+                    List<Object> objects = new ArrayList<>();
+                    for (Element object : directChildren(child, "object")) {
+                        objectCount++;
+                        if (objects.size() >= 500) { objectsTruncated = true; continue; }
+                        Map<String, Object> entry = mapOf(
+                                "id", object.getAttribute("id"),
+                                "name", object.getAttribute("name"),
+                                "type", object.hasAttribute("class") ? object.getAttribute("class") : object.getAttribute("type"),
+                                "x", floatAttr(object, "x", 0f),
+                                "y", floatAttr(object, "y", 0f),
+                                "width", floatAttr(object, "width", 0f),
+                                "height", floatAttr(object, "height", 0f),
+                                "rotation", floatAttr(object, "rotation", 0f),
+                                "visible", !"0".equals(object.getAttribute("visible")),
+                                "properties", tmxProperties(object)
+                        );
+                        objects.add(entry);
+                    }
+                    objectGroups.add(mapOf("name", groupName, "properties", tmxProperties(child),
+                            "objects", objects, "objectsReturned", objects.size()));
+                }
+            }
+            boolean requestedFound = requestedLayer == null || requestedLayer.isEmpty() ||
+                    layerNames.stream().anyMatch(name -> name.equalsIgnoreCase(requestedLayer));
+            return mapOf(
+                    "ok", true,
+                    "map", map,
+                    "fog", fog,
+                    "tilesets", tilesets,
+                    "layers", layers,
+                    "selectedLayer", selectedLayerResult,
+                    "objectGroups", objectGroups,
+                    "objectCount", objectCount,
+                    "objectsTruncated", objectsTruncated,
+                    "requestedLayer", requestedLayer == null || requestedLayer.isEmpty() ? null : requestedLayer,
+                    "requestedLayerFound", requestedFound,
+                    "gridIncluded", includeGrid
+            );
+        } catch (Throwable error) {
+            return mapOf("ok", false, "error", "Map layout read failed: " + String.valueOf(error.getMessage()));
+        }
+    }
+
     // ---------- HTTP ----------
 
     private void startHttp() {
-        for (int candidate = DEFAULT_PORT; candidate < DEFAULT_PORT + 20; candidate++) {
-            ServerSocket server = tryBind(candidate);
-            if (server == null) continue;
-            port = candidate;
-            Thread t = new Thread(() -> serve(server), "rwpp-probe-http");
-            t.setDaemon(true);
-            t.start();
-            log("probe listening on http://127.0.0.1:" + port + "/state");
+        try {
+            authToken = loadOrCreateAuthToken();
+        } catch (Throwable t) {
+            log("probe HTTP disabled: cannot safely create/read auth token: " + t.getMessage());
             return;
         }
-        log("probe failed: no free port in " + DEFAULT_PORT + ".." + (DEFAULT_PORT + 19));
+        int configured = configuredPort();
+        ServerSocket server = tryBind(configured);
+        if (server == null) {
+            log("probe HTTP disabled: configured loopback port " + configured + " is unavailable; set RWPP_PROBE_PORT explicitly");
+            return;
+        }
+        port = configured;
+        Thread t = new Thread(() -> serve(server), "rwpp-probe-http");
+        t.setDaemon(true);
+        t.start();
+        log("authenticated probe listening on http://127.0.0.1:" + port);
     }
 
     private static ServerSocket tryBind(int candidate) {
         try {
             ServerSocket server = new ServerSocket();
             server.setReuseAddress(true);
-            server.bind(new java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), candidate));
+            server.bind(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), candidate));
             return server;
         } catch (IOException e) {
             return null;
+        }
+    }
+
+    private static boolean envEnabled(String name) {
+        return "1".equals(System.getenv(name));
+    }
+
+    private static String loadOrCreateAuthToken() throws IOException {
+        Path dir = Path.of(System.getProperty("user.home"), ".rwpp-probe");
+        if (Files.isSymbolicLink(dir)) throw new IOException("Refusing a symbolic-link token directory");
+        Files.createDirectories(dir);
+        try {
+            Files.setPosixFilePermissions(dir, Set.of(PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE));
+        } catch (UnsupportedOperationException ignored) {
+            // Windows inherits the current user's profile-directory ACL.
+        }
+        Path file = dir.resolve("probe.token");
+        if (Files.isSymbolicLink(file)) throw new IOException("Refusing a symbolic-link token file");
+
+        if (!Files.exists(file)) {
+            byte[] random = new byte[32];
+            new SecureRandom().nextBytes(random);
+            String generated = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+            try {
+                Files.writeString(file, generated, StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            } catch (java.nio.file.FileAlreadyExistsException ignored) {
+                // Another game instance may have created the token concurrently.
+            }
+        }
+
+        String token = Files.readString(file, StandardCharsets.UTF_8).trim();
+        if (!token.matches("[A-Za-z0-9_-]{43}")) throw new IOException("Invalid probe token file");
+        try {
+            Files.setPosixFilePermissions(dir, Set.of(PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE));
+            Files.setPosixFilePermissions(file, Set.of(PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE));
+        } catch (UnsupportedOperationException ignored) {
+            // Windows uses the user's profile-directory ACL instead of POSIX mode bits.
+        }
+        return token;
+    }
+
+    private static String hmac(String message) throws Exception {
+        Mac mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(authToken.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        byte[] digest = mac.doFinal(message.getBytes(StandardCharsets.UTF_8));
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(digest);
+    }
+
+    private static synchronized Map<String, Object> createChallenge() throws Exception {
+        long now = System.currentTimeMillis();
+        CHALLENGES.entrySet().removeIf(entry -> entry.getValue() < now);
+        // Bound memory even if another local process floods the unauthenticated
+        // challenge endpoint. Every challenge expires after 30 seconds.
+        if (CHALLENGES.size() >= 256) return null;
+        byte[] random = new byte[32];
+        new SecureRandom().nextBytes(random);
+        String nonce = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+        CHALLENGES.put(nonce, now + 30000L);
+        return mapOf("nonce", nonce, "proof", hmac("server:" + nonce));
+    }
+
+    private static boolean authorized(String nonce, String proof, String requestTarget) {
+        if (authToken == null || nonce == null || proof == null || requestTarget == null ||
+                !nonce.matches("[A-Za-z0-9_-]{43}") || !proof.matches("[A-Za-z0-9_-]{43}") ||
+                requestTarget.length() > 4096 || requestTarget.indexOf('\r') >= 0 || requestTarget.indexOf('\n') >= 0) return false;
+        Long expiresAt = CHALLENGES.remove(nonce);
+        if (expiresAt == null || expiresAt < System.currentTimeMillis()) return false;
+        try {
+            byte[] expected = hmac("client:GET:" + requestTarget + ":" + nonce).getBytes(StandardCharsets.UTF_8);
+            byte[] supplied = proof.getBytes(StandardCharsets.UTF_8);
+            return MessageDigest.isEqual(expected, supplied);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Map<String, String> readHeaders(InputStream in) throws IOException {
+        Map<String, String> headers = new LinkedHashMap<>();
+        for (int i = 0; i < 32; i++) {
+            String line = readRequestLine(in);
+            if (line.isEmpty()) return headers;
+            int colon = line.indexOf(':');
+            if (colon <= 0) throw new IOException("Malformed HTTP header");
+            String key = line.substring(0, colon).trim().toLowerCase(java.util.Locale.ROOT);
+            String value = line.substring(colon + 1).trim();
+            headers.put(key, value);
+        }
+        throw new IOException("Too many HTTP headers");
+    }
+
+    private static int configuredPort() {
+        try {
+            int candidate = Integer.parseInt(System.getenv().getOrDefault("RWPP_PROBE_PORT", "17999"));
+            return candidate >= 1024 && candidate <= 65535 ? candidate : DEFAULT_PORT;
+        } catch (Throwable ignored) {
+            return DEFAULT_PORT;
         }
     }
 
@@ -521,9 +1034,38 @@ public final class ProbeLauncher extends ExtensionLauncher {
         while (!server.isClosed()) {
             try (Socket socket = server.accept()) {
                 socket.setSoTimeout(3000);
-                String requestLine = readRequestLine(socket.getInputStream());
+                InputStream input = socket.getInputStream();
+                String requestLine = readRequestLine(input);
+                Map<String, String> headers = readHeaders(input);
+                if (!requestLine.startsWith("GET ") || !(requestLine.endsWith(" HTTP/1.1") || requestLine.endsWith(" HTTP/1.0"))) {
+                    writeResponse(socket.getOutputStream(), 405, json(mapOf("error", "GET required")));
+                    continue;
+                }
+                if (!(("127.0.0.1:" + port).equals(headers.get("host")))) {
+                    writeResponse(socket.getOutputStream(), 403, json(mapOf("error", "invalid Host")));
+                    continue;
+                }
+                if (headers.containsKey("origin") && !headers.get("origin").isEmpty()) {
+                    writeResponse(socket.getOutputStream(), 403, json(mapOf("error", "browser Origin requests are not accepted")));
+                    continue;
+                }
                 String path = parsePath(requestLine);
                 String query = parseQuery(requestLine);
+                if (path.equals("/challenge")) {
+                    Map<String, Object> challenge = createChallenge();
+                    if (challenge == null) {
+                        writeResponse(socket.getOutputStream(), 429, json(mapOf("error", "too many pending challenges")));
+                    } else {
+                        writeResponse(socket.getOutputStream(), 200, json(challenge));
+                    }
+                    continue;
+                }
+                String[] requestParts = requestLine.split(" ");
+                String requestTarget = requestParts.length > 1 ? requestParts[1] : "/";
+                if (!authorized(headers.get("x-probe-nonce"), headers.get("x-probe-proof"), requestTarget)) {
+                    writeResponse(socket.getOutputStream(), 401, json(mapOf("error", "unauthorized")));
+                    continue;
+                }
                 String body;
                 int code = 200;
                 if (path.equals("/ping")) {
@@ -531,12 +1073,12 @@ public final class ProbeLauncher extends ExtensionLauncher {
                             "events", eventCount, "record", sessionFile == null ? null : sessionFile.getName()));
                 } else if (path.equals("/state")) {
                     body = json(snapshot());
-                } else if (path.equals("/cmdlist")) {
-                    body = json(commandList());
-                } else if (path.equals("/cmd")) {
-                    body = json(runCommand(firstParam(query, "line")));
                 } else if (path.equals("/units")) {
                     body = json(unitPositions(firstParam(query, "side"), firstParam(query, "neutral")));
+                } else if (path.equals("/map")) {
+                    String requestedLayer = firstParam(query, "layer");
+                    boolean includeGrid = "1".equals(firstParam(query, "grid"));
+                    body = json(mapLayout(requestedLayer, includeGrid));
                 } else if (path.equals("/missions")) {
                     body = json(missionList());
                 } else if (path.equals("/panel")) {
@@ -601,7 +1143,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
         if (game == null) return mapOf("ok", false, "error", "拿不到 Game 实例");
         io.github.rwpp.game.world.World world = game.getWorld();
         if (world == null) return mapOf("ok", false, "error", "对局未就绪");
-        boolean skipNeutral = !"1".equals(neutral);
+        boolean includeNeutral = "1".equals(neutral);
         Integer myTeam = null;
         try {
             io.github.rwpp.game.GameRoom room = game.getGameRoom();
@@ -611,55 +1153,131 @@ public final class ProbeLauncher extends ExtensionLauncher {
         }
         List<Object> mine = new ArrayList<>();
         List<Object> others = new ArrayList<>();
+        List<Object> neutrals = new ArrayList<>();
+        int mineTotal = 0;
         int otherTotal = 0;
+        int neutralTotal = 0;
         Map<String, Object> teamCounts = new LinkedHashMap<>();
+        List<?> onScreenObjects = null;
+        boolean cameraViewportAvailable = false;
+        try {
+            onScreenObjects = world.getAllObjectOnScreen();
+            cameraViewportAvailable = onScreenObjects != null;
+        } catch (Throwable ignored) { }
+        int cameraViewportUnitCount = 0;
         List<?> all = world.getAllObject();
         if (all != null) {
             for (Object o : all) {
                 if (!(o instanceof io.github.rwpp.game.units.GameUnit)) continue;
                 io.github.rwpp.game.units.GameUnit u = (io.github.rwpp.game.units.GameUnit) o;
-                int team;
+                io.github.rwpp.game.Player owner;
                 try {
-                    if (u.getPlayer() == null) continue;
-                    team = u.getPlayer().getTeam();
+                    owner = u.getPlayer();
                 } catch (Throwable t) {
                     continue;
                 }
+                int team;
+                if (owner == null) {
+                    team = -1;
+                } else {
+                    try {
+                        team = owner.getTeam();
+                    } catch (Throwable t) {
+                        continue;
+                    }
+                }
+                if (team < 0 && !includeNeutral) continue;
                 Map<String, Object> item = new LinkedHashMap<>();
                 item.put("team", team);
+                item.put("ownerKnown", owner != null);
                 item.put("type", unitTypeName(u));
                 item.put("x", Math.round(u.getX()));
                 item.put("y", Math.round(u.getY()));
-                try { item.put("hp", Math.round(u.getHealth())); } catch (Throwable ignored) { }
                 try {
-                    Object internal = internalUnitOf(u);
-                    if (internal != null) {
-                        Object eh = fieldValue(internal, "eh");
-                        if (eh instanceof Number) item.put("eh", ((Number) eh).longValue());
+                    float hp = u.getHealth();
+                    float maxHp = u.getMaxHealth();
+                    item.put("hp", Math.round(hp));
+                    item.put("maxHp", Math.round(maxHp));
+                    if (maxHp > 0f) item.put("hpRatio", Math.round(hp / maxHp * 1000f) / 1000.0);
+                } catch (Throwable ignored) { }
+                try { item.put("dead", u.isDead()); } catch (Throwable ignored) { }
+                try { item.put("maxAttackRange", Math.round(u.getMaxAttackRange())); } catch (Throwable ignored) { }
+                try {
+                    io.github.rwpp.game.units.UnitType unitType = u.getType();
+                    if (unitType != null) {
+                        if (unitType.getMovementType() != null) item.put("movementType", String.valueOf(unitType.getMovementType()));
+                        item.put("isBuilder", unitType.isBuilder());
+                    }
+                } catch (Throwable ignored) { }
+                Boolean inCameraViewport = cameraViewportAvailable ? onScreenObjects.contains(u) : null;
+                item.put("inCameraViewport", inCameraViewport);
+                if (Boolean.TRUE.equals(inCameraViewport)) cameraViewportUnitCount++;
+                Object stableId = stableUnitId(u);
+                if (stableId != null) item.put("eh", stableId);
+                try {
+                    io.github.rwpp.game.units.GameUnit target = u.getTarget();
+                    if (target != null) {
+                        Map<String, Object> targetInfo = mapOf(
+                                "id", stableUnitId(target),
+                                "type", unitTypeName(target),
+                                "x", Math.round(target.getX()),
+                                "y", Math.round(target.getY()),
+                                "hp", Math.round(target.getHealth())
+                        );
+                        try {
+                            io.github.rwpp.game.Player targetOwner = target.getPlayer();
+                            if (targetOwner != null) targetInfo.put("team", targetOwner.getTeam());
+                        } catch (Throwable ignored) { }
+                        item.put("target", targetInfo);
                     }
                 } catch (Throwable ignored) { }
                 boolean isMine = myTeam != null && team == myTeam;
-                if (!isMine && skipNeutral && team < 0) continue;
-                if (isMine) {
-                    if (mine.size() < 200) mine.add(item);
+                if (team < 0) {
+                    neutralTotal += 1;
+                    if (!"mine".equals(side) && neutrals.size() < 500) neutrals.add(item);
+                } else if (isMine) {
+                    mineTotal += 1;
+                    if (!"other".equals(side) && mine.size() < 500) mine.add(item);
                 } else {
                     otherTotal += 1;
                     String tk = "t" + team;
                     Object prev = teamCounts.get(tk);
                     teamCounts.put(tk, (prev instanceof Number ? ((Number) prev).intValue() : 0) + 1);
-                    if (!"mine".equals(side) && others.size() < 200) others.add(item);
+                    if (!"mine".equals(side) && others.size() < 500) others.add(item);
                 }
             }
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("myTeam", myTeam);
-        out.put("mineCount", mine.size());
+        out.put("mineCount", mineTotal);
         out.put("otherCount", otherTotal);
+        out.put("neutralCount", neutralTotal);
+        out.put("cameraViewportAvailable", cameraViewportAvailable);
+        out.put("cameraViewportUnitCount", cameraViewportAvailable ? cameraViewportUnitCount : null);
+        out.put("cameraViewportObjectCount", cameraViewportAvailable ? onScreenObjects.size() : null);
         out.put("otherByTeam", teamCounts);
+        out.put("truncated", mapOf(
+                "mine", mineTotal > mine.size(),
+                "others", otherTotal > others.size(),
+                "neutral", neutralTotal > neutrals.size()
+        ));
         if (!"other".equals(side)) out.put("mine", mine);
         if (!"mine".equals(side)) out.put("others", others);
+        if (includeNeutral && !"mine".equals(side)) out.put("neutral", neutrals);
         return out;
+    }
+
+    private static Object stableUnitId(io.github.rwpp.game.units.GameUnit unit) {
+        try {
+            Object internal = internalUnitOf(unit);
+            if (internal != null) {
+                Object id = fieldValue(internal, "eh");
+                if (id instanceof Number) return ((Number) id).longValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static String unitTypeName(io.github.rwpp.game.units.GameUnit u) {
@@ -1052,52 +1670,6 @@ public final class ProbeLauncher extends ExtensionLauncher {
         } catch (Throwable ignored) {
         }
         return ok[0];
-    }
-
-    /** RWPP 内置聊天命令的清单（只读）。 */
-    private static Map<String, Object> commandList() {
-        List<Object> commands = new ArrayList<>();
-        String prefix = "";
-        try {
-            io.github.rwpp.command.CommandHandler handler = io.github.rwpp.GlobalKt.getCommands();
-            if (handler != null) {
-                prefix = handler.getPrefix();
-                List<?> list = handler.getCommandList();
-                if (list != null) {
-                    for (Object o : list) {
-                        if (!(o instanceof io.github.rwpp.command.CommandHandler.Command)) continue;
-                        io.github.rwpp.command.CommandHandler.Command c = (io.github.rwpp.command.CommandHandler.Command) o;
-                        Map<String, Object> m = new LinkedHashMap<>();
-                        m.put("text", c.getText());
-                        m.put("params", c.getParamText());
-                        m.put("desc", c.getDescription());
-                        commands.add(m);
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            return mapOf("ok", false, "error", String.valueOf(t));
-        }
-        return mapOf("ok", true, "prefix", prefix, "count", commands.size(), "commands", commands);
-    }
-
-    /** 执行一条聊天命令（会真的生效，慎用）。 */
-    private static Map<String, Object> runCommand(String line) {
-        if (line == null || line.trim().isEmpty()) return mapOf("ok", false, "error", "缺少 line 参数");
-        try {
-            io.github.rwpp.command.CommandHandler handler = io.github.rwpp.GlobalKt.getCommands();
-            if (handler == null) return mapOf("ok", false, "error", "命令系统未初始化");
-            Object resp = handler.handleMessage(line);
-            if (resp instanceof io.github.rwpp.command.CommandHandler.CommandResponse) {
-                io.github.rwpp.command.CommandHandler.CommandResponse r = (io.github.rwpp.command.CommandHandler.CommandResponse) resp;
-                return mapOf("ok", true, "line", line, "type", String.valueOf(r.getType()),
-                        "command", r.getCommand() == null ? null : r.getCommand().getText(),
-                        "run", r.getRunCommand());
-            }
-            return mapOf("ok", true, "line", line, "response", String.valueOf(resp));
-        } catch (Throwable t) {
-            return mapOf("ok", false, "error", String.valueOf(t));
-        }
     }
 
     /** 少量写操作：开局 / 改钱 / 按类型选中 / 取消选中。 */
@@ -1594,8 +2166,18 @@ public final class ProbeLauncher extends ExtensionLauncher {
 
     private static void writeResponse(OutputStream out, int code, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        String head = "HTTP/1.1 " + code + (code == 200 ? " OK" : " Not Found") + "\r\n"
+        String reason = switch (code) {
+            case 200 -> "OK";
+            case 400 -> "Bad Request";
+            case 401 -> "Unauthorized";
+            case 403 -> "Forbidden";
+            case 405 -> "Method Not Allowed";
+            default -> "Not Found";
+        };
+        String head = "HTTP/1.1 " + code + " " + reason + "\r\n"
                 + "Content-Type: application/json; charset=utf-8\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
                 + "Content-Length: " + bytes.length + "\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(head.getBytes(StandardCharsets.US_ASCII));

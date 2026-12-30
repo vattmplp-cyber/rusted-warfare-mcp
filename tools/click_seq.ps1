@@ -1,6 +1,6 @@
 param(
   [Parameter(Mandatory=$true)][string]$Clicks,
-  [int]$GapMs = 150,
+  [ValidateRange(0, 2000)][int]$GapMs = 0,
   [switch]$NoFocus
 )
 $ErrorActionPreference = "Stop"
@@ -22,17 +22,19 @@ $p = Get-Process RWPP -ErrorAction SilentlyContinue | Where-Object { $_.MainWind
 if (-not $p) { Write-Host "NO_WINDOW"; exit 1 }
 $h = $p.MainWindowHandle
 
-if (-not $NoFocus) {
+if (-not $NoFocus -and [CS]::GetForegroundWindow() -ne $h) {
+  # Use the Alt-key foreground workaround only when the game is not already active.
   [void][CS]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 80
+  Start-Sleep -Milliseconds 10
   [void][CS]::ShowWindow($h, 9)
   [void][CS]::SetForegroundWindow($h)
-  Start-Sleep -Milliseconds 180
+  Start-Sleep -Milliseconds 50
   [void][CS]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 320
+  Start-Sleep -Milliseconds 20
 }
 $fg = [CS]::GetForegroundWindow()
 Write-Host ("foreground=" + $fg + " game=" + $h + " match=" + ($fg -eq $h))
+if ($fg -ne $h) { Write-Host "FOCUS_FAILED: refusing to click another window"; exit 2 }
 
 foreach ($pair in $Clicks.Split(';')) {
   $xy = $pair.Split(',')
@@ -43,22 +45,20 @@ foreach ($pair in $Clicks.Split(';')) {
     if ($xy[2] -eq 'r') { $right = $true }
     if ($xy[2] -eq 'c') { $ctrl = $true }
   }
-  [void][CS]::SetCursorPos(400, 830)
-  Start-Sleep -Milliseconds 80
-  [void][CS]::SetCursorPos($x, $y)
-  Start-Sleep -Milliseconds 70
-  if ($ctrl) { [CS]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60 }
+  # Set the pointer directly; the old off-target move and 80 ms wait added latency.
+  if (-not [CS]::SetCursorPos($x, $y)) { throw "SetCursorPos failed for $x,$y" }
+  if ($ctrl) { [CS]::keybd_event(0x11, 0, 0, [UIntPtr]::Zero) }
   $down = if ($right) { 0x0008 } else { 0x0002 }
   $up = if ($right) { 0x0010 } else { 0x0004 }
   [CS]::mouse_event($down, 0, 0, 0, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 70
+  # Keep a short press so the game reliably receives the button-down/up pair.
+  Start-Sleep -Milliseconds 20
   [CS]::mouse_event($up, 0, 0, 0, [UIntPtr]::Zero)
-  Start-Sleep -Milliseconds 60
   if ($ctrl) { [CS]::keybd_event(0x11, 0, 2, [UIntPtr]::Zero) }
   $tag = ""
   if ($right) { $tag = " right" }
   if ($ctrl) { $tag = $tag + " ctrl" }
   Write-Host ("click " + $x + "," + $y + $tag)
-  Start-Sleep -Milliseconds $GapMs
+  if ($GapMs -gt 0) { Start-Sleep -Milliseconds $GapMs }
 }
 Write-Host "done"

@@ -21,3 +21,10 @@ node_modules/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local probe credentials and environment files
+probe.token
+*.token
+.env
+.env.*
+!.env.example
