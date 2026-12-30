@@ -36,6 +36,11 @@ const PROTOCOL = '2024-11-05'
 function readProbeToken() {
   let token
   try {
+    const directoryStat = fs.lstatSync(path.dirname(TOKEN_FILE))
+    const tokenStat = fs.lstatSync(TOKEN_FILE)
+    if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory() ||
+        tokenStat.isSymbolicLink() || !tokenStat.isFile()) return null
+    if (process.platform !== 'win32' && (tokenStat.mode & 0o077) !== 0) return null
     token = fs.readFileSync(TOKEN_FILE, 'utf8').trim()
   } catch {
     return null
@@ -100,8 +105,10 @@ function runNode(script, args = [], timeoutMs = 120000) {
 
 function runPowerShell(script, args = [], timeoutMs = 120000) {
   return new Promise((resolve) => {
+    const systemRoot = process.env.SystemRoot || 'C:\\Windows'
+    const powershell = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
     const argv = ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', script, ...args]
-    execFile('powershell.exe', argv, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+    execFile(powershell, argv, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
       resolve({
         ok: !error,
         stdout: String(stdout || ''),
