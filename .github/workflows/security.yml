@@ -1,4 +1,4 @@
-name: Security checks
+name: Security checks and RWPP build
 
 on:
   push:
@@ -16,18 +16,63 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  security-smoke:
+  security-and-build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
       - name: Verify Node.js
         run: node --version
+
       - name: Run MCP security tests
         run: node tools/security-test.mjs
+
       - name: Check Java source guardrails
         run: |
           ! grep -F 'D:/Game/dsh-launcher-adapters/scripts/rwpp-maintain.mjs' mcp/server.mjs
           ! grep -F 'ExecutionPolicy' mcp/server.mjs
           ! grep -F 'path.equals("/cmd")' src/probe/ProbeLauncher.java
           grep -F 'MessageDigest.isEqual' src/probe/ProbeLauncher.java
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Download and verify official RWPP 1.6.2 classpath
+        env:
+          RWPP_RELEASE_SHA256: a2ae8f7d6a56f6217b726a3d3fa227bd798171ad3a4efcb31a71cb922c34539d
+        run: |
+          set -euo pipefail
+          RWPP_JAR="$RUNNER_TEMP/RWPP-multiplatform-x64-1.6.2-release.jar"
+          curl --fail --location --retry 3 --silent --show-error \
+            "https://github.com/RWPP-Team/RWPP/releases/download/v1.6.2/RWPP-multiplatform-x64-1.6.2-release.jar" \
+            --output "$RWPP_JAR"
+          echo "$RWPP_RELEASE_SHA256  $RWPP_JAR" | sha256sum --check --strict
+          echo "RWPP_JAR=$RWPP_JAR" >> "$GITHUB_ENV"
+
+      - name: Compile probe extension against RWPP 1.6.2
+        run: |
+          set -euo pipefail
+          rm -rf build probe.jar
+          mkdir -p build
+          javac -encoding UTF-8 --release 17 \
+            -cp "$RWPP_JAR" \
+            -d build \
+            src/probe/ProbeLauncher.java
+          cp info.toml build/info.toml
+          jar --create --file probe.jar -C build .
+          jar --list --file probe.jar
+          jar --list --file probe.jar | grep -Fx 'probe/ProbeLauncher.class'
+          jar --list --file probe.jar | grep -Fx 'info.toml'
+          test -s probe.jar
+
+      - name: Upload probe.jar
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: probe-jar-${{ github.sha }}
+          path: probe.jar
+          if-no-files-found: error
+          retention-days: 14
