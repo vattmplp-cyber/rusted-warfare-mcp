@@ -1159,7 +1159,11 @@ public final class ProbeLauncher extends ExtensionLauncher {
         int neutralTotal = 0;
         Map<String, Object> teamCounts = new LinkedHashMap<>();
         List<?> onScreenObjects = null;
-        try { onScreenObjects = world.getAllObjectOnScreen(); } catch (Throwable ignored) { }
+        boolean cameraViewportAvailable = false;
+        try {
+            onScreenObjects = world.getAllObjectOnScreen();
+            cameraViewportAvailable = onScreenObjects != null;
+        } catch (Throwable ignored) { }
         int cameraViewportUnitCount = 0;
         List<?> all = world.getAllObject();
         if (all != null) {
@@ -1205,9 +1209,9 @@ public final class ProbeLauncher extends ExtensionLauncher {
                         item.put("isBuilder", unitType.isBuilder());
                     }
                 } catch (Throwable ignored) { }
-                boolean inCameraViewport = onScreenObjects != null && onScreenObjects.contains(u);
+                Boolean inCameraViewport = cameraViewportAvailable ? onScreenObjects.contains(u) : null;
                 item.put("inCameraViewport", inCameraViewport);
-                if (inCameraViewport) cameraViewportUnitCount++;
+                if (Boolean.TRUE.equals(inCameraViewport)) cameraViewportUnitCount++;
                 Object stableId = stableUnitId(u);
                 if (stableId != null) item.put("eh", stableId);
                 try {
@@ -1249,8 +1253,9 @@ public final class ProbeLauncher extends ExtensionLauncher {
         out.put("mineCount", mineTotal);
         out.put("otherCount", otherTotal);
         out.put("neutralCount", neutralTotal);
-        out.put("cameraViewportUnitCount", cameraViewportUnitCount);
-        out.put("cameraViewportObjectCount", onScreenObjects == null ? null : onScreenObjects.size());
+        out.put("cameraViewportAvailable", cameraViewportAvailable);
+        out.put("cameraViewportUnitCount", cameraViewportAvailable ? cameraViewportUnitCount : null);
+        out.put("cameraViewportObjectCount", cameraViewportAvailable ? onScreenObjects.size() : null);
         out.put("otherByTeam", teamCounts);
         out.put("truncated", mapOf(
                 "mine", mineTotal > mine.size(),

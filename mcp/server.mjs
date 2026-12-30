@@ -174,7 +174,7 @@ function makeTacticalMap(state, units, cellSize, mapInfo = null) {
         maxAttackRange: finiteNumber(item.maxAttackRange),
         movementType: String(item.movementType || 'unknown'),
         isBuilder: item.isBuilder === true,
-        inCameraViewport: item.inCameraViewport === true,
+        inCameraViewport: item.inCameraViewport === true ? true : item.inCameraViewport === false ? false : null,
         target: item.target || null,
         ownerKnown: item.ownerKnown !== false,
       })
@@ -272,7 +272,8 @@ function makeTacticalMap(state, units, cellSize, mapInfo = null) {
       hostile: units.otherCount ?? hostile.length,
       neutral: units.neutralCount ?? neutral.length,
       returnedEntities: entities.length,
-      inCameraViewport: units.cameraViewportUnitCount ?? entities.filter(entity => entity.inCameraViewport).length,
+      inCameraViewport: units.cameraViewportAvailable === false ? null :
+        (units.cameraViewportUnitCount ?? entities.filter(entity => entity.inCameraViewport === true).length),
       cameraViewportObjects: units.cameraViewportObjectCount ?? null,
     },
     layers,
