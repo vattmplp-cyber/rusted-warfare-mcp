@@ -596,7 +596,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
     private static boolean authorized(String nonce, String proof, String requestTarget) {
         if (authToken == null || nonce == null || proof == null || requestTarget == null ||
                 !nonce.matches("[A-Za-z0-9_-]{43}") || !proof.matches("[A-Za-z0-9_-]{43}") ||
-                requestTarget.length() > 4096 || requestTarget.indexOf('\\r') >= 0 || requestTarget.indexOf('\\n') >= 0) return false;
+                requestTarget.length() > 4096 || requestTarget.indexOf('\r') >= 0 || requestTarget.indexOf('\n') >= 0) return false;
         Long expiresAt = CHALLENGES.remove(nonce);
         if (expiresAt == null || expiresAt < System.currentTimeMillis()) return false;
         try {
