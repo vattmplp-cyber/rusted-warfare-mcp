@@ -51,7 +51,17 @@ values = [ "probe" ]
 
 扩展**只在游戏启动时加载**，改完要重启游戏。
 
-### 2. 注册 MCP
+### 2. 首次启动与本地认证
+
+首次启动游戏扩展时，会在当前 Windows 用户目录创建随机访问令牌：
+
+```text
+%USERPROFILE%\\.rwpp-probe\\probe.token
+```
+
+令牌由 256 位随机数生成。请勿提交到 Git、上传或分享令牌文件。游戏和 MCP 必须由同一个 Windows 用户运行。若令牌丢失，停止游戏后删除该文件并重新启动扩展，即可生成新令牌；随后重启 MCP。
+
+注册 MCP：
 
 ```json
 "rusted-warfare": {
@@ -60,7 +70,7 @@ values = [ "probe" ]
 }
 ```
 
-根目录默认取 `server.mjs` 的上一级，也可用环境变量 `RWPP_PROBE_ROOT` 覆盖。
+默认端口为 `17999`；如需更改，游戏与 MCP 环境中的 `RWPP_PROBE_PORT` 必须一致。根目录默认取 `server.mjs` 的上一级，也可用 `RWPP_PROBE_ROOT` 覆盖。HTTP 仅绑定 `127.0.0.1`，使用 Bearer-токен，并拒绝浏览器 Origin 请求。
 
 ### 3. 自检
 
@@ -69,7 +79,7 @@ node tools/mcp-smoke.mjs    # initialize + tools/list + 一次调用
 node tools/mcp-test.mjs     # 顺带验证 rw_playbook / rw_panel_map
 ```
 
-## 工具（15 个）
+## 工具（14 个）
 
 | 工具 | 读/写 | 作用 |
 | --- | --- | --- |
@@ -87,7 +97,6 @@ node tools/mcp-test.mjs     # 顺带验证 rw_playbook / rw_panel_map
 | `rw_records_list` | 读 | 记录文件列表 |
 | `rw_summarize` | 读 | 记录摘要（按键/点击/经济/战斗/UI/选中） |
 | `rw_timeline` | 读 | 合并时间线 |
-| `rw_maintain` | 写 | `status` / `stop` / `backup` / `rotate` / `prune-crash` |
 
 ## 探针接口
 
@@ -98,9 +107,17 @@ node tools/mcp-test.mjs     # 顺带验证 rw_playbook / rw_panel_map
 生产 / 升级走 `enqueue`（建筑侧 `building.a(entry,false)`），建造走 `build2`（`units.y.a(ctx,type,-1,x,y)`）。
 **这两条 2026-11-03 新增，编译通过但游戏内验证未完成**，详见 [UI-MAP.md](UI-MAP.md) 第七节。
 
+## 安全与隐私
+
+- HTTP API 仅接受带有 `Authorization: Bearer` 的请求，拒绝非本地 Host、浏览器 Origin 和非 GET 请求。
+- MCP 从 `%USERPROFILE%\\.rwpp-probe\\probe.token` 读取令牌；游戏与 MCP 应由同一个 Windows 用户启动。
+- 默认不记录聊天内容、玩家姓名、键盘按键或光标位置。只有显式设置 `RWPP_PROBE_RECORD_KEYS=1` / `RWPP_PROBE_RECORD_CURSOR=1` 才会记录相应的诊断数据。
+- 已移除外部绝对路径 `rwpp-maintain.mjs` 执行入口；PowerShell 不再使用 `ExecutionPolicy Bypass`。
+- MCP 会在发出请求前限制动作参数、数值范围和批量点击数量。
+
 ## 已知限制
 
-- 探针只绑 `127.0.0.1:17999`，**没有鉴权**，别暴露到公网。
+- 探针只绑定 `127.0.0.1`，HTTP API 需要本地随机 Bearer-токен；`/cmd` 和 `/cmdlist` 路由已移除。不要分享 `probe.token`。
 - 扩展只在游戏启动时加载，改代码必须重启游戏。
 - `/act?do=move` 用的是内部 `e(float,float)`，坐标语义和 `/units` 的世界坐标对不上——**指挥用右键点击，别用它**。
 - 合成点击要求游戏窗口在前台且尺寸未变；失焦或 ESC 菜单打开时画面冻结、点击无效。

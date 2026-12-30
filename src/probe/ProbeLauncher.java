@@ -26,12 +26,19 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * RWPP 只读探针 + 操作记录器（1.6.2）。
@@ -48,6 +55,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
     private static BufferedWriter writer;
     private static File sessionFile;
     private static volatile int eventCount = 0;
+    private static volatile String authToken;
 
     private final long startedAt = System.currentTimeMillis();
     private volatile int port = DEFAULT_PORT;
@@ -124,10 +132,13 @@ public final class ProbeLauncher extends ExtensionLauncher {
                     new kotlin.jvm.functions.Function2<KeyboardEvent, Object, Object>() {
                         @Override
                         public Object invoke(KeyboardEvent e, Object cont) {
-                            Map<String, Object> m = new LinkedHashMap<>();
-                            m.put("keyCode", e.getKeyCode());
-                            m.put("key", keyName(e.getKeyCode()));
-                            recordEvent("key", m);
+                            // Keystroke logging is opt-in because keys may contain chat text.
+                            if (envEnabled("RWPP_PROBE_RECORD_KEYS")) {
+                                Map<String, Object> m = new LinkedHashMap<>();
+                                m.put("keyCode", e.getKeyCode());
+                                m.put("key", keyName(e.getKeyCode()));
+                                recordEvent("key", m);
+                            }
                             return kotlin.Unit.INSTANCE;
                         }
                     });
@@ -136,10 +147,8 @@ public final class ProbeLauncher extends ExtensionLauncher {
                     new kotlin.jvm.functions.Function2<ChatMessageEvent, Object, Object>() {
                         @Override
                         public Object invoke(ChatMessageEvent e, Object cont) {
-                            Map<String, Object> m = new LinkedHashMap<>();
-                            m.put("sender", e.getSender());
-                            m.put("message", e.getMessage());
-                            recordEvent("chat", m);
+                            // Never persist player names or chat contents.
+                            recordEvent("chat", null);
                             return kotlin.Unit.INSTANCE;
                         }
                     });
@@ -210,6 +219,7 @@ public final class ProbeLauncher extends ExtensionLauncher {
             while (true) {
                 try {
                     Map<String, Object> now = sample();
+                    if (!envEnabled("RWPP_PROBE_RECORD_CURSOR")) now.remove("cursor");
                     long t0 = System.currentTimeMillis();
                     boolean changed = last == null || !now.equals(last);
                     if (changed || t0 - lastBeat >= HEARTBEAT_MS) {
@@ -488,27 +498,100 @@ public final class ProbeLauncher extends ExtensionLauncher {
     // ---------- HTTP ----------
 
     private void startHttp() {
-        for (int candidate = DEFAULT_PORT; candidate < DEFAULT_PORT + 20; candidate++) {
+        try {
+            authToken = loadOrCreateAuthToken();
+        } catch (Throwable t) {
+            log("probe HTTP disabled: cannot safely create/read auth token: " + t.getMessage());
+            return;
+        }
+        int basePort = configuredPort();
+        for (int candidate = basePort; candidate < Math.min(65536, basePort + 20); candidate++) {
             ServerSocket server = tryBind(candidate);
             if (server == null) continue;
             port = candidate;
             Thread t = new Thread(() -> serve(server), "rwpp-probe-http");
             t.setDaemon(true);
             t.start();
-            log("probe listening on http://127.0.0.1:" + port + "/state");
+            log("authenticated probe listening on http://127.0.0.1:" + port);
             return;
         }
-        log("probe failed: no free port in " + DEFAULT_PORT + ".." + (DEFAULT_PORT + 19));
+        log("probe failed: no free loopback port in " + basePort + ".." + Math.min(65535, basePort + 19));
     }
 
     private static ServerSocket tryBind(int candidate) {
         try {
             ServerSocket server = new ServerSocket();
             server.setReuseAddress(true);
-            server.bind(new java.net.InetSocketAddress(InetAddress.getLoopbackAddress(), candidate));
+            server.bind(new java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), candidate));
             return server;
         } catch (IOException e) {
             return null;
+        }
+    }
+
+    private static boolean envEnabled(String name) {
+        return "1".equals(System.getenv(name));
+    }
+
+    private static String loadOrCreateAuthToken() throws IOException {
+        Path dir = Path.of(System.getProperty("user.home"), ".rwpp-probe");
+        if (Files.isSymbolicLink(dir)) throw new IOException("Refusing a symbolic-link token directory");
+        Files.createDirectories(dir);
+        Path file = dir.resolve("probe.token");
+        if (Files.isSymbolicLink(file)) throw new IOException("Refusing a symbolic-link token file");
+
+        if (!Files.exists(file)) {
+            byte[] random = new byte[32];
+            new SecureRandom().nextBytes(random);
+            String generated = Base64.getUrlEncoder().withoutPadding().encodeToString(random);
+            try {
+                Files.writeString(file, generated, StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+            } catch (java.nio.file.FileAlreadyExistsException ignored) {
+                // Another game instance may have created the token concurrently.
+            }
+        }
+
+        String token = Files.readString(file, StandardCharsets.UTF_8).trim();
+        if (!token.matches("[A-Za-z0-9_-]{43}")) throw new IOException("Invalid probe token file");
+        try {
+            Files.setPosixFilePermissions(dir, Set.of(PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE));
+            Files.setPosixFilePermissions(file, Set.of(PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE));
+        } catch (UnsupportedOperationException ignored) {
+            // Windows uses the user's profile-directory ACL instead of POSIX mode bits.
+        }
+        return token;
+    }
+
+    private static boolean authorized(String header) {
+        if (authToken == null || header == null || !header.startsWith("Bearer ")) return false;
+        byte[] expected = authToken.getBytes(StandardCharsets.UTF_8);
+        byte[] supplied = header.substring(7).getBytes(StandardCharsets.UTF_8);
+        return MessageDigest.isEqual(expected, supplied);
+    }
+
+    private static Map<String, String> readHeaders(InputStream in) throws IOException {
+        Map<String, String> headers = new LinkedHashMap<>();
+        for (int i = 0; i < 32; i++) {
+            String line = readRequestLine(in);
+            if (line.isEmpty()) return headers;
+            int colon = line.indexOf(':');
+            if (colon <= 0) throw new IOException("Malformed HTTP header");
+            String key = line.substring(0, colon).trim().toLowerCase(java.util.Locale.ROOT);
+            String value = line.substring(colon + 1).trim();
+            headers.put(key, value);
+        }
+        throw new IOException("Too many HTTP headers");
+    }
+
+    private static int configuredPort() {
+        try {
+            int candidate = Integer.parseInt(System.getenv().getOrDefault("RWPP_PROBE_PORT", "17999"));
+            return candidate >= 1024 && candidate <= 65535 ? candidate : DEFAULT_PORT;
+        } catch (Throwable ignored) {
+            return DEFAULT_PORT;
         }
     }
 
@@ -521,7 +604,25 @@ public final class ProbeLauncher extends ExtensionLauncher {
         while (!server.isClosed()) {
             try (Socket socket = server.accept()) {
                 socket.setSoTimeout(3000);
-                String requestLine = readRequestLine(socket.getInputStream());
+                InputStream input = socket.getInputStream();
+                String requestLine = readRequestLine(input);
+                Map<String, String> headers = readHeaders(input);
+                if (!requestLine.startsWith("GET ") || !(requestLine.endsWith(" HTTP/1.1") || requestLine.endsWith(" HTTP/1.0"))) {
+                    writeResponse(socket.getOutputStream(), 405, json(mapOf("error", "GET required")));
+                    continue;
+                }
+                if (!(("127.0.0.1:" + port).equals(headers.get("host")))) {
+                    writeResponse(socket.getOutputStream(), 403, json(mapOf("error", "invalid Host")));
+                    continue;
+                }
+                if (headers.containsKey("origin") && !headers.get("origin").isEmpty()) {
+                    writeResponse(socket.getOutputStream(), 403, json(mapOf("error", "browser Origin requests are not accepted")));
+                    continue;
+                }
+                if (!authorized(headers.get("authorization"))) {
+                    writeResponse(socket.getOutputStream(), 401, json(mapOf("error", "unauthorized")));
+                    continue;
+                }
                 String path = parsePath(requestLine);
                 String query = parseQuery(requestLine);
                 String body;
@@ -531,10 +632,6 @@ public final class ProbeLauncher extends ExtensionLauncher {
                             "events", eventCount, "record", sessionFile == null ? null : sessionFile.getName()));
                 } else if (path.equals("/state")) {
                     body = json(snapshot());
-                } else if (path.equals("/cmdlist")) {
-                    body = json(commandList());
-                } else if (path.equals("/cmd")) {
-                    body = json(runCommand(firstParam(query, "line")));
                 } else if (path.equals("/units")) {
                     body = json(unitPositions(firstParam(query, "side"), firstParam(query, "neutral")));
                 } else if (path.equals("/missions")) {
@@ -1594,8 +1691,18 @@ public final class ProbeLauncher extends ExtensionLauncher {
 
     private static void writeResponse(OutputStream out, int code, String body) throws IOException {
         byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
-        String head = "HTTP/1.1 " + code + (code == 200 ? " OK" : " Not Found") + "\r\n"
+        String reason = switch (code) {
+            case 200 -> "OK";
+            case 400 -> "Bad Request";
+            case 401 -> "Unauthorized";
+            case 403 -> "Forbidden";
+            case 405 -> "Method Not Allowed";
+            default -> "Not Found";
+        };
+        String head = "HTTP/1.1 " + code + " " + reason + "\r\n"
                 + "Content-Type: application/json; charset=utf-8\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
                 + "Content-Length: " + bytes.length + "\r\n"
                 + "Connection: close\r\n\r\n";
         out.write(head.getBytes(StandardCharsets.US_ASCII));

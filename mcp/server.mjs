@@ -10,30 +10,54 @@
 import { execFile } from 'node:child_process'
 import path from 'node:path'
 import fs from 'node:fs'
+import os from 'node:os'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
 
 // 项目根目录：默认是本文件上一级，可用环境变量 RWPP_PROBE_ROOT 覆盖
 const ROOT = process.env.RWPP_PROBE_ROOT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const PROBE = 'http://127.0.0.1:17999'
+const PROBE_PORT = Number(process.env.RWPP_PROBE_PORT || 17999)
+if (!Number.isInteger(PROBE_PORT) || PROBE_PORT < 1024 || PROBE_PORT > 65535) {
+  throw new Error('RWPP_PROBE_PORT must be an integer from 1024 to 65535')
+}
+// Deliberately fixed to IPv4 loopback: never permit a remote probe URL.
+const PROBE = `http://127.0.0.1:${PROBE_PORT}`
+const TOKEN_FILE = path.join(os.homedir(), '.rwpp-probe', 'probe.token')
 const RECORDS = path.join(ROOT, 'records')
 const TOOLS_DIR = path.join(ROOT, 'tools')
-const MAINTAIN = 'D:/Game/dsh-launcher-adapters/scripts/rwpp-maintain.mjs'
 const NODE = process.execPath
 
 const SERVER_INFO = { name: 'rusted-warfare', version: '1.0.0' }
 const PROTOCOL = '2024-11-05'
 
+function readProbeToken() {
+  let token
+  try {
+    token = fs.readFileSync(TOKEN_FILE, 'utf8').trim()
+  } catch {
+    return null
+  }
+  return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null
+}
+
 async function probe(pathname, timeoutMs = 6000) {
+  const token = readProbeToken()
+  if (!token) {
+    return { ok: false, error: `Probe token missing or invalid: ${TOKEN_FILE}. Start the game extension once to create it.` }
+  }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const res = await fetch(PROBE + pathname, { signal: controller.signal })
-    const text = await res.text()
+    const res = await fetch(PROBE + pathname, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal,
+    })
+    const responseText = await res.text()
+    if (!res.ok) return { ok: false, error: `Probe HTTP ${res.status}: ${responseText.slice(0, 300)}` }
     try {
-      return { ok: true, data: JSON.parse(text) }
+      return { ok: true, data: JSON.parse(responseText) }
     } catch {
-      return { ok: true, data: text }
+      return { ok: true, data: responseText }
     }
   } catch (error) {
     return { ok: false, error: String(error && error.message ? error.message : error) }
@@ -57,8 +81,8 @@ function runNode(script, args = [], timeoutMs = 120000) {
 
 function runPowerShell(script, args = [], timeoutMs = 120000) {
   return new Promise((resolve) => {
-    const argv = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, ...args]
-    execFile('powershell', argv, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const argv = ['-NoLogo', '-NoProfile', '-NonInteractive', '-File', script, ...args]
+    execFile('powershell.exe', argv, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }, (error, stdout, stderr) => {
       resolve({
         ok: !error,
         stdout: String(stdout || ''),
@@ -129,8 +153,8 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        do: { type: 'string' },
-        v: { type: 'string' },
+        do: { type: 'string', enum: ['move', 'select', 'credits', 'spawn', 'mission', 'startmatch', 'unpause', 'use', 'build2', 'enqueue', 'moveall'] },
+        v: { type: 'string', maxLength: 160 },
       },
       required: ['do'],
       additionalProperties: false,
@@ -176,20 +200,6 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: { limit: { type: 'number' } },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'rw_maintain',
-    description: '游戏目录维护：status / stop / backup / rotate / prune-crash。可传 dir 指定游戏目录、keep 指定备份保留份数。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        command: { type: 'string', enum: ['status', 'stop', 'backup', 'rotate', 'prune-crash'] },
-        dir: { type: 'string' },
-        keep: { type: 'number' },
-      },
-      required: ['command'],
       additionalProperties: false,
     },
   },
@@ -260,14 +270,46 @@ async function callTool(name, args = {}) {
       return textResult(r.data)
     }
     case 'rw_act': {
-      if (!args.do) return errorResult('缺少 do 参数')
-      const q = `/act?do=${encodeURIComponent(args.do)}` + (args.v ? `&v=${encodeURIComponent(args.v)}` : '')
+      const action = args.do
+      const value = args.v === undefined ? '' : args.v
+      const allowed = new Set(['move', 'select', 'credits', 'spawn', 'mission', 'startmatch', 'unpause', 'use', 'build2', 'enqueue', 'moveall'])
+      if (typeof action !== 'string' || !allowed.has(action)) return errorResult('不支持的动作')
+      if (typeof value !== 'string' || value.length > 160) return errorResult('v параметр має бути текстом до 160 символів')
+      const parseCoords = (parts, offset = 0) => {
+        if (parts.length !== offset + 2) return false
+        return parts.slice(offset).map(Number).every((n) => Number.isFinite(n) && Math.abs(n) <= 100000)
+      }
+      if (action === 'credits' && (!/^\\d{1,10}$/.test(value) || Number(value) > 1000000000)) {
+        return errorResult('credits має бути цілим числом від 0 до 1 000 000 000')
+      }
+      if ((action === 'move' || action === 'moveall') && !parseCoords(value.split(','))) {
+        return errorResult('координати мають бути двома скінченними числами в межах ±100000')
+      }
+      if (action === 'build2') {
+        const parts = value.split(',')
+        if (parts.length !== 3 || !/^\\d{1,3}$/.test(parts[0]) || Number(parts[0]) > 200 || !parseCoords(parts, 1)) {
+          return errorResult('build2 очікує index,x,y з обмеженими числовими значеннями')
+        }
+      }
+      if (action === 'spawn') {
+        const parts = value.split(',')
+        if (parts.length !== 4 || !parts[0].trim() || parts[0].length > 64 || !parseCoords(parts, 1) ||
+            !/^\\d{1,2}$/.test(parts[3]) || Number(parts[3]) < 1 || Number(parts[3]) > 50) {
+          return errorResult('spawn очікує unit,x,y,count; count дозволено від 1 до 50')
+        }
+      }
+      if (['select', 'mission', 'use', 'enqueue'].includes(action) && (!value.trim() || value.length > 100)) {
+        return errorResult(`${action} потребує непорожнього значення до 100 символів`)
+      }
+      if (['startmatch', 'unpause'].includes(action) && value !== '') return errorResult(`${action} не приймає v`)
+      const q = `/act?do=${encodeURIComponent(action)}` + (value ? `&v=${encodeURIComponent(value)}` : '')
       const r = await probe(q, 10000)
       if (!r.ok) return errorResult('探针没应答：' + r.error)
       return textResult(r.data)
     }
     case 'rw_buildmenu': {
-      const tech = Number.isFinite(Number(args.tech)) ? Number(args.tech) : 0
+      const tech = args.tech === undefined ? 0 : Number(args.tech)
+      if (!Number.isInteger(tech) || tech < 0 || tech > 10) return errorResult('tech має бути цілим числом від 0 до 10')
       const r = await probe(`/buildmenu?tech=${tech}`, 8000)
       if (!r.ok) return errorResult('探针没应答：' + r.error)
       const data = r.data || {}
@@ -300,14 +342,6 @@ async function callTool(name, args = {}) {
       const out = (r.stdout || '') + (r.stderr ? '\n[stderr]\n' + r.stderr : '')
       return r.ok ? textResult(out) : errorResult(out || '分析脚本失败')
     }
-    case 'rw_maintain': {
-      const argv = [args.command]
-      if (args.dir) argv.push('--dir', args.dir)
-      if (args.keep) argv.push('--keep', String(args.keep))
-      const r = await runNode(MAINTAIN, argv, 300000)
-      const out = (r.stdout || '') + (r.stderr ? '\n[stderr]\n' + r.stderr : '')
-      return r.ok ? textResult(out) : errorResult(out || '维护脚本失败')
-    }
     case 'rw_panel_map': {
       const r = await probe('/panel')
       if (!r.ok) return errorResult('探针没应答：' + r.error)
@@ -330,11 +364,20 @@ async function callTool(name, args = {}) {
       return textResult({ unit: data.unit || null, count: actions.length, rows })
     }
     case 'rw_click': {
-      if (!args.clicks) return errorResult('缺少 clicks 参数')
+      if (typeof args.clicks !== 'string' || args.clicks.length > 1600) return errorResult('clicks має бути текстом до 1600 символів')
+      const pairs = args.clicks.split(';')
+      if (!pairs.length || pairs.length > 40 || pairs.some((pair) => !/^\\d{1,5},\\d{1,5}(?:,[cr])?$/.test(pair) ||
+          Number(pair.split(',')[0]) > 16384 || Number(pair.split(',')[1]) > 16384)) {
+        return errorResult('clicks містить некоректні координати або більше 40 натискань')
+      }
       const script = path.join(TOOLS_DIR, 'click_seq.ps1')
       if (!fs.existsSync(script)) return errorResult('找不到点击脚本：' + script)
-      const argv = ['-Clicks', String(args.clicks)]
-      if (args.gapMs) argv.push('-GapMs', String(Math.max(50, Math.min(2000, Number(args.gapMs)))))
+      const argv = ['-Clicks', args.clicks]
+      if (args.gapMs !== undefined) {
+        const gap = Number(args.gapMs)
+        if (!Number.isFinite(gap) || gap < 50 || gap > 2000) return errorResult('gapMs має бути від 50 до 2000')
+        argv.push('-GapMs', String(gap))
+      }
       const r = await runPowerShell(script, argv, 60000)
       const out = (r.stdout || '') + (r.stderr ? '\n[stderr]\n' + r.stderr : '')
       return r.ok ? textResult(out || '点击已发送') : errorResult(out || '点击失败')
