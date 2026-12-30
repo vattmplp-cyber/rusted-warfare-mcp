@@ -64,9 +64,11 @@ const probe = createServer((req, res) => {
       otherCount: 1,
       neutralCount: 1,
       truncated: { mine: false, others: false, neutral: false },
-      mine: [{ eh: 101, type: 'Builder', team: 1, x: 100, y: 100, hp: 80, ownerKnown: true }],
-      others: [{ eh: 202, type: 'Tank', team: 2, x: tacticalRevision ? 900 : 840, y: 100, hp: tacticalRevision ? 60 : 100, ownerKnown: true }],
-      neutral: [{ eh: 303, type: 'Tree', team: -1, x: 400, y: 300, hp: 10, ownerKnown: false }]
+      cameraViewportUnitCount: 1,
+      cameraViewportObjectCount: 4,
+      mine: [{ eh: 101, type: 'Builder', team: 1, x: 100, y: 100, hp: 80, maxHp: 100, hpRatio: 0.8, maxAttackRange: 0, movementType: 'LAND', isBuilder: true, inCameraViewport: true, ownerKnown: true }],
+      others: [{ eh: 202, type: 'Tank', team: 2, x: tacticalRevision ? 900 : 840, y: 100, hp: tacticalRevision ? 60 : 100, maxHp: 100, hpRatio: tacticalRevision ? 0.6 : 1, maxAttackRange: 180, movementType: 'LAND', isBuilder: false, inCameraViewport: false, target: null, ownerKnown: true }],
+      neutral: [{ eh: 303, type: 'Tree', team: -1, x: 400, y: 300, hp: 10, maxHp: 10, movementType: 'NONE', isBuilder: false, inCameraViewport: true, ownerKnown: false }]
     }))
   } else if (req.url.startsWith('/map')) {
     const parsed = new URL(req.url, 'http://127.0.0.1')
@@ -157,6 +159,12 @@ try {
     assert.equal(firstMap.mapLayout.map.widthTiles, 2)
     assert.equal(firstMap.mapLayout.fog.mode, 'BasicFog')
     assert.ok(firstMap.grid.some((cell) => cell.hostile.count === 1))
+    const tank = firstMap.entities.find((entity) => entity.id === '202')
+    assert.equal(tank.maxHp, 100)
+    assert.equal(tank.maxAttackRange, 180)
+    assert.equal(tank.movementType, 'LAND')
+    assert.equal(tank.inCameraViewport, false)
+    assert.equal(firstMap.totals.inCameraViewport, 2)
     tacticalRevision = 1
     send(child, { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'rw_tactical_map', arguments: {} } })
     const tacticalSecond = await waitForReply(replies, 11)

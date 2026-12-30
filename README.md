@@ -88,7 +88,7 @@ node tools/mcp-test.mjs     # 顺带验证 rw_playbook / rw_panel_map
 | `rw_tactical_map` | 读 | 主战术态势：友军/敌军/中立对象、坐标网格、兵种构成、与上次查询相比的动态变化，并自动附加当前地图的缓存结构摘要 |
 | `rw_map_layout` | 读 | 活动地图 TMX 尺寸、图层、瓦片集/内嵌瓦片属性、触发对象；可按需请求某一层完整 RLE 网格 |
 | `rw_screenshot` | 读 | 按需返回真实游戏窗口截图（MCP image）；不自动轮询、不主动切换焦点 |
-| `rw_units` | 读 | 单位坐标 + 稳定对象 ID `eh`（`side`=mine/other/all；`neutral=1` 单独返回中立对象） |
+| `rw_units` | 读 | 单位坐标/稳定 ID、HP/最大 HP、攻击距离、移动类型、建造者标记、当前目标及是否在摄像机视口内 |
 | `rw_panel` | 读 | 当前选中单位的面板动作（名字 + 说明） |
 | `rw_buildmenu` | 读 | **原生枚举建造菜单**（`index/name/desc/price`），不依赖分辨率 |
 | `rw_missions` | 读 | 战役关卡清单 |
@@ -108,6 +108,7 @@ node tools/mcp-test.mjs     # 顺带验证 rw_playbook / rw_panel_map
 - Ground/Items 的 GID 只有在 TMX 内嵌 tileset tile properties 时才会得到语义标签（例如 `water`, `water-bridge`, `lava`, `cliff-soft`, `large-cliff`, `large-rock`, `block-land`, `res_pool`）。若 tileset 是外部引用且 tile 属性没有嵌入，工具会保留 tileset source/GID，并明确说明属性不可用，不臆测。
 - `rw_tactical_map` / `rw_map_layout` 只在 AI 请求时计算；不后台轮询、不自动附带大网格。读取 Ground/Items/Units 全图是按需操作，适合地图加载/变化时或 AI 需要规划路径时调用。
 - `rw_screenshot` 是独立的可选视觉检查。它将当前 RWPP 客户端窗口图像作为 MCP image 返回，不会主动将游戏窗口切到前台。建议只在需要核对视觉地形、遮挡、HUD 或识别 TMX 属性无法表达的细节时调用。
+- 每个单位还会带 maxHP、攻击距离、MovementType、建造者标记、当前攻击目标，以及 `inCameraViewport`（由 `World.getAllObjectOnScreen()` 得到）。视口标记只表示对象在当前摄像机画面范围内，不等于 fog-of-war 可见。
 - 房间 fogMode/revealedMap 是全局配置，不等于每个敌方单位/地图格的实际可见状态；这一点仍需单独研究。
 
 ## 探针接口

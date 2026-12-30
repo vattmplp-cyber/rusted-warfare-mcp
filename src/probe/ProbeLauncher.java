@@ -1158,6 +1158,9 @@ public final class ProbeLauncher extends ExtensionLauncher {
         int otherTotal = 0;
         int neutralTotal = 0;
         Map<String, Object> teamCounts = new LinkedHashMap<>();
+        List<?> onScreenObjects = null;
+        try { onScreenObjects = world.getAllObjectOnScreen(); } catch (Throwable ignored) { }
+        int cameraViewportUnitCount = 0;
         List<?> all = world.getAllObject();
         if (all != null) {
             for (Object o : all) {
@@ -1186,12 +1189,42 @@ public final class ProbeLauncher extends ExtensionLauncher {
                 item.put("type", unitTypeName(u));
                 item.put("x", Math.round(u.getX()));
                 item.put("y", Math.round(u.getY()));
-                try { item.put("hp", Math.round(u.getHealth())); } catch (Throwable ignored) { }
                 try {
-                    Object internal = internalUnitOf(u);
-                    if (internal != null) {
-                        Object eh = fieldValue(internal, "eh");
-                        if (eh instanceof Number) item.put("eh", ((Number) eh).longValue());
+                    float hp = u.getHealth();
+                    float maxHp = u.getMaxHealth();
+                    item.put("hp", Math.round(hp));
+                    item.put("maxHp", Math.round(maxHp));
+                    if (maxHp > 0f) item.put("hpRatio", Math.round(hp / maxHp * 1000f) / 1000.0);
+                } catch (Throwable ignored) { }
+                try { item.put("dead", u.isDead()); } catch (Throwable ignored) { }
+                try { item.put("maxAttackRange", Math.round(u.getMaxAttackRange())); } catch (Throwable ignored) { }
+                try {
+                    io.github.rwpp.game.units.UnitType unitType = u.getType();
+                    if (unitType != null) {
+                        if (unitType.getMovementType() != null) item.put("movementType", String.valueOf(unitType.getMovementType()));
+                        item.put("isBuilder", unitType.isBuilder());
+                    }
+                } catch (Throwable ignored) { }
+                boolean inCameraViewport = onScreenObjects != null && onScreenObjects.contains(u);
+                item.put("inCameraViewport", inCameraViewport);
+                if (inCameraViewport) cameraViewportUnitCount++;
+                Object stableId = stableUnitId(u);
+                if (stableId != null) item.put("eh", stableId);
+                try {
+                    io.github.rwpp.game.units.GameUnit target = u.getTarget();
+                    if (target != null) {
+                        Map<String, Object> targetInfo = mapOf(
+                                "id", stableUnitId(target),
+                                "type", unitTypeName(target),
+                                "x", Math.round(target.getX()),
+                                "y", Math.round(target.getY()),
+                                "hp", Math.round(target.getHealth())
+                        );
+                        try {
+                            io.github.rwpp.game.Player targetOwner = target.getPlayer();
+                            if (targetOwner != null) targetInfo.put("team", targetOwner.getTeam());
+                        } catch (Throwable ignored) { }
+                        item.put("target", targetInfo);
                     }
                 } catch (Throwable ignored) { }
                 boolean isMine = myTeam != null && team == myTeam;
@@ -1216,6 +1249,8 @@ public final class ProbeLauncher extends ExtensionLauncher {
         out.put("mineCount", mineTotal);
         out.put("otherCount", otherTotal);
         out.put("neutralCount", neutralTotal);
+        out.put("cameraViewportUnitCount", cameraViewportUnitCount);
+        out.put("cameraViewportObjectCount", onScreenObjects == null ? null : onScreenObjects.size());
         out.put("otherByTeam", teamCounts);
         out.put("truncated", mapOf(
                 "mine", mineTotal > mine.size(),
@@ -1226,6 +1261,18 @@ public final class ProbeLauncher extends ExtensionLauncher {
         if (!"mine".equals(side)) out.put("others", others);
         if (includeNeutral && !"mine".equals(side)) out.put("neutral", neutrals);
         return out;
+    }
+
+    private static Object stableUnitId(io.github.rwpp.game.units.GameUnit unit) {
+        try {
+            Object internal = internalUnitOf(unit);
+            if (internal != null) {
+                Object id = fieldValue(internal, "eh");
+                if (id instanceof Number) return ((Number) id).longValue();
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static String unitTypeName(io.github.rwpp.game.units.GameUnit u) {
