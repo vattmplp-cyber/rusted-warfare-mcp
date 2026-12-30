@@ -504,18 +504,17 @@ public final class ProbeLauncher extends ExtensionLauncher {
             log("probe HTTP disabled: cannot safely create/read auth token: " + t.getMessage());
             return;
         }
-        int basePort = configuredPort();
-        for (int candidate = basePort; candidate < Math.min(65536, basePort + 20); candidate++) {
-            ServerSocket server = tryBind(candidate);
-            if (server == null) continue;
-            port = candidate;
-            Thread t = new Thread(() -> serve(server), "rwpp-probe-http");
-            t.setDaemon(true);
-            t.start();
-            log("authenticated probe listening on http://127.0.0.1:" + port);
+        int configured = configuredPort();
+        ServerSocket server = tryBind(configured);
+        if (server == null) {
+            log("probe HTTP disabled: configured loopback port " + configured + " is unavailable; set RWPP_PROBE_PORT explicitly");
             return;
         }
-        log("probe failed: no free loopback port in " + basePort + ".." + Math.min(65535, basePort + 19));
+        port = configured;
+        Thread t = new Thread(() -> serve(server), "rwpp-probe-http");
+        t.setDaemon(true);
+        t.start();
+        log("authenticated probe listening on http://127.0.0.1:" + port);
     }
 
     private static ServerSocket tryBind(int candidate) {
@@ -537,6 +536,12 @@ public final class ProbeLauncher extends ExtensionLauncher {
         Path dir = Path.of(System.getProperty("user.home"), ".rwpp-probe");
         if (Files.isSymbolicLink(dir)) throw new IOException("Refusing a symbolic-link token directory");
         Files.createDirectories(dir);
+        try {
+            Files.setPosixFilePermissions(dir, Set.of(PosixFilePermission.OWNER_READ,
+                    PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE));
+        } catch (UnsupportedOperationException ignored) {
+            // Windows inherits the current user's profile-directory ACL.
+        }
         Path file = dir.resolve("probe.token");
         if (Files.isSymbolicLink(file)) throw new IOException("Refusing a symbolic-link token file");
 
@@ -1149,52 +1154,6 @@ public final class ProbeLauncher extends ExtensionLauncher {
         } catch (Throwable ignored) {
         }
         return ok[0];
-    }
-
-    /** RWPP 内置聊天命令的清单（只读）。 */
-    private static Map<String, Object> commandList() {
-        List<Object> commands = new ArrayList<>();
-        String prefix = "";
-        try {
-            io.github.rwpp.command.CommandHandler handler = io.github.rwpp.GlobalKt.getCommands();
-            if (handler != null) {
-                prefix = handler.getPrefix();
-                List<?> list = handler.getCommandList();
-                if (list != null) {
-                    for (Object o : list) {
-                        if (!(o instanceof io.github.rwpp.command.CommandHandler.Command)) continue;
-                        io.github.rwpp.command.CommandHandler.Command c = (io.github.rwpp.command.CommandHandler.Command) o;
-                        Map<String, Object> m = new LinkedHashMap<>();
-                        m.put("text", c.getText());
-                        m.put("params", c.getParamText());
-                        m.put("desc", c.getDescription());
-                        commands.add(m);
-                    }
-                }
-            }
-        } catch (Throwable t) {
-            return mapOf("ok", false, "error", String.valueOf(t));
-        }
-        return mapOf("ok", true, "prefix", prefix, "count", commands.size(), "commands", commands);
-    }
-
-    /** 执行一条聊天命令（会真的生效，慎用）。 */
-    private static Map<String, Object> runCommand(String line) {
-        if (line == null || line.trim().isEmpty()) return mapOf("ok", false, "error", "缺少 line 参数");
-        try {
-            io.github.rwpp.command.CommandHandler handler = io.github.rwpp.GlobalKt.getCommands();
-            if (handler == null) return mapOf("ok", false, "error", "命令系统未初始化");
-            Object resp = handler.handleMessage(line);
-            if (resp instanceof io.github.rwpp.command.CommandHandler.CommandResponse) {
-                io.github.rwpp.command.CommandHandler.CommandResponse r = (io.github.rwpp.command.CommandHandler.CommandResponse) resp;
-                return mapOf("ok", true, "line", line, "type", String.valueOf(r.getType()),
-                        "command", r.getCommand() == null ? null : r.getCommand().getText(),
-                        "run", r.getRunCommand());
-            }
-            return mapOf("ok", true, "line", line, "response", String.valueOf(resp));
-        } catch (Throwable t) {
-            return mapOf("ok", false, "error", String.valueOf(t));
-        }
     }
 
     /** 少量写操作：开局 / 改钱 / 按类型选中 / 取消选中。 */

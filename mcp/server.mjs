@@ -275,11 +275,13 @@ async function callTool(name, args = {}) {
       const allowed = new Set(['move', 'select', 'credits', 'spawn', 'mission', 'startmatch', 'unpause', 'use', 'build2', 'enqueue', 'moveall'])
       if (typeof action !== 'string' || !allowed.has(action)) return errorResult('不支持的动作')
       if (typeof value !== 'string' || value.length > 160) return errorResult('v параметр має бути текстом до 160 символів')
-      const parseCoords = (parts, offset = 0) => {
-        if (parts.length !== offset + 2) return false
-        return parts.slice(offset).map(Number).every((n) => Number.isFinite(n) && Math.abs(n) <= 100000)
+      const parseCoords = (parts, offset = 0, exact = true) => {
+        if ((exact && parts.length !== offset + 2) || parts.length < offset + 2) return false
+        return parts.slice(offset, offset + 2).every((part) =>
+          /^-?(?:\d+(?:\.\d*)?|\.\d+)$/.test(part) &&
+          Number.isFinite(Number(part)) && Math.abs(Number(part)) <= 100000)
       }
-      if (action === 'credits' && (!/^\\d{1,10}$/.test(value) || Number(value) > 1000000000)) {
+      if (action === 'credits' && (!/^\d{1,10}$/.test(value) || Number(value) > 1000000000)) {
         return errorResult('credits має бути цілим числом від 0 до 1 000 000 000')
       }
       if ((action === 'move' || action === 'moveall') && !parseCoords(value.split(','))) {
@@ -287,14 +289,14 @@ async function callTool(name, args = {}) {
       }
       if (action === 'build2') {
         const parts = value.split(',')
-        if (parts.length !== 3 || !/^\\d{1,3}$/.test(parts[0]) || Number(parts[0]) > 200 || !parseCoords(parts, 1)) {
+        if (parts.length !== 3 || !/^\d{1,3}$/.test(parts[0]) || Number(parts[0]) > 200 || !parseCoords(parts, 1)) {
           return errorResult('build2 очікує index,x,y з обмеженими числовими значеннями')
         }
       }
       if (action === 'spawn') {
         const parts = value.split(',')
-        if (parts.length !== 4 || !parts[0].trim() || parts[0].length > 64 || !parseCoords(parts, 1) ||
-            !/^\\d{1,2}$/.test(parts[3]) || Number(parts[3]) < 1 || Number(parts[3]) > 50) {
+        if (parts.length !== 4 || !parts[0].trim() || parts[0].length > 64 || !parseCoords(parts, 1, false) ||
+            !/^\d{1,2}$/.test(parts[3]) || Number(parts[3]) < 1 || Number(parts[3]) > 50) {
           return errorResult('spawn очікує unit,x,y,count; count дозволено від 1 до 50')
         }
       }
@@ -366,7 +368,7 @@ async function callTool(name, args = {}) {
     case 'rw_click': {
       if (typeof args.clicks !== 'string' || args.clicks.length > 1600) return errorResult('clicks має бути текстом до 1600 символів')
       const pairs = args.clicks.split(';')
-      if (!pairs.length || pairs.length > 40 || pairs.some((pair) => !/^\\d{1,5},\\d{1,5}(?:,[cr])?$/.test(pair) ||
+      if (!pairs.length || pairs.length > 40 || pairs.some((pair) => !/^\d{1,5},\d{1,5}(?:,[cr])?$/.test(pair) ||
           Number(pair.split(',')[0]) > 16384 || Number(pair.split(',')[1]) > 16384)) {
         return errorResult('clicks містить некоректні координати або більше 40 натискань')
       }

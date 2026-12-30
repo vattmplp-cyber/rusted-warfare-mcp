@@ -56,7 +56,7 @@ values = [ "probe" ]
 首次启动游戏扩展时，会在当前 Windows 用户目录创建随机访问令牌：
 
 ```text
-%USERPROFILE%\\.rwpp-probe\\probe.token
+%USERPROFILE%\.rwpp-probe\probe.token
 ```
 
 令牌由 256 位随机数生成。请勿提交到 Git、上传或分享令牌文件。游戏和 MCP 必须由同一个 Windows 用户运行。若令牌丢失，停止游戏后删除该文件并重新启动扩展，即可生成新令牌；随后重启 MCP。
@@ -110,7 +110,7 @@ node tools/mcp-test.mjs     # 顺带验证 rw_playbook / rw_panel_map
 ## 安全与隐私
 
 - HTTP API 仅接受带有 `Authorization: Bearer` 的请求，拒绝非本地 Host、浏览器 Origin 和非 GET 请求。
-- MCP 从 `%USERPROFILE%\\.rwpp-probe\\probe.token` 读取令牌；游戏与 MCP 应由同一个 Windows 用户启动。
+- MCP 从 `%USERPROFILE%\.rwpp-probe\probe.token` 读取令牌；游戏与 MCP 应由同一个 Windows 用户启动。
 - 默认不记录聊天内容、玩家姓名、键盘按键或光标位置。只有显式设置 `RWPP_PROBE_RECORD_KEYS=1` / `RWPP_PROBE_RECORD_CURSOR=1` 才会记录相应的诊断数据。
 - 已移除外部绝对路径 `rwpp-maintain.mjs` 执行入口；PowerShell 不再使用 `ExecutionPolicy Bypass`。
 - MCP 会在发出请求前限制动作参数、数值范围和批量点击数量。
